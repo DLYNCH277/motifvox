@@ -129,7 +129,7 @@ Copy `.env.example`. Blank values are ignored. Do not commit `.env`.
 
 Accepting a TeamShared review is not implemented. Accept can run a held tool call, and Phase 1 does not run external actions.
 
-The SQLite file remains the working copy in TeamShared mode so drafts and rulebook versions stay addressable. Deletes of that directory are reloaded from TeamShared on the next read. Two processes should not share one brand against two empty databases at the same time.
+The SQLite file remains the working copy in TeamShared mode so drafts and rulebook versions stay addressable. Writes go to TeamShared first and the working copy second. If TeamShared rejects the write, the working copy is left as it was, so this directory cannot claim a turn that a fresh directory would not see. If the working copy fails after TeamShared accepted the write, the next read loads the remote record again. Deletes of the data directory are reloaded from TeamShared on the next read. Listings merge the brand index with records recalled by tag, and a newer draft timestamp replaces the cached copy.
 
 ## Voice rulebook
 
