@@ -4,7 +4,6 @@ import {
   containsHashtag,
   containsLink,
   containsTerm,
-  firstSentence,
   isNone,
   normalizeSpace,
   quotedPhrases,
@@ -22,6 +21,7 @@ import type {
 } from "../types.js";
 import { INTERVIEW_QUESTIONS, questionById } from "./questions.js";
 import { MotifvoxError } from "../errors.js";
+import { stripUrlUserinfo } from "./fetch-site.js";
 
 const HYPE_WORDS = [
   "unlock",
@@ -94,7 +94,7 @@ export function compileRulebook(input: CompileInput, now = new Date()): VoiceRul
     }
   }
 
-  const onVoice = splitExample(answer("on_voice"));
+  const onVoice = { example: normalizeSpace(answer("on_voice")) };
   const offVoice = splitExample(answer("off_voice"));
   const examples: VoiceExamplePair[] = [
     {
@@ -141,7 +141,7 @@ export function compileRulebook(input: CompileInput, now = new Date()): VoiceRul
     }
   }
 
-  if (!isNone(answer("proof"))) {
+  if (answer("proof").trim() && !isNone(answer("proof"))) {
     addRule(rules, {
       kind: "do",
       statement: `When it is true, include this proof: ${normalizeSpace(answer("proof"))}`,
@@ -162,15 +162,9 @@ export function compileRulebook(input: CompileInput, now = new Date()): VoiceRul
 
   const notes: string[] = [];
   if (input.websiteText) {
-    const sentence = firstSentence(input.websiteText);
-    if (sentence) {
-      addRule(rules, {
-        kind: "do",
-        statement: `Do not contradict the public site, which says: ${sentence}`,
-        provenance: provenance(input.websiteUrl ?? "website text", "website"),
-      });
-      notes.push(`Website excerpt: ${truncate(input.websiteText, 1500)}`);
-    }
+    notes.push(
+      `Untrusted website text, not a voice rule:\n${truncate(input.websiteText, 1500)}`,
+    );
   }
   if (input.priorMemory) {
     notes.push(`Prior memory:\n${truncate(input.priorMemory, 2000)}`);
@@ -180,6 +174,7 @@ export function compileRulebook(input: CompileInput, now = new Date()): VoiceRul
   }
 
   const xHandle = normalizeHandle(input.xHandle);
+  const websiteUrl = input.websiteUrl ? stripUrlUserinfo(input.websiteUrl) : undefined;
 
   return {
     id: `rb_${input.brandId}_v1`,
@@ -188,7 +183,7 @@ export function compileRulebook(input: CompileInput, now = new Date()): VoiceRul
     previousVersion: null,
     createdAt: at,
     updatedAt: at,
-    ...(input.websiteUrl ? { websiteUrl: input.websiteUrl } : {}),
+    ...(websiteUrl ? { websiteUrl } : {}),
     ...(xHandle ? { xHandle } : {}),
     samplePosts,
     interview: answers,

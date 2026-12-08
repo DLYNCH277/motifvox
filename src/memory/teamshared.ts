@@ -1,4 +1,4 @@
-import { assertBrandId, MotifvoxError } from "../errors.js";
+import { assertBrandId, assertRulebookVersion, MotifvoxError } from "../errors.js";
 import { jsonRecord } from "../text.js";
 import type {
   ApprovalLogEntry,
@@ -57,6 +57,7 @@ export class TeamSharedMemory implements MemoryAdapter {
   ) {}
 
   async prepare(input: PrepareInput): Promise<PreparedContext> {
+    await this.getRulebook(input.brandId);
     const local = await this.local.prepare(input);
     const remote = await this.mcp.callTool("context_prepare", {
       prompt: input.prompt,
@@ -77,7 +78,6 @@ export class TeamSharedMemory implements MemoryAdapter {
   }
 
   async commit(input: CommitInput): Promise<void> {
-    await this.local.commit(input);
     await this.mcp.callTool("context_commit", {
       summary: input.summary,
       close: false,
@@ -85,11 +85,11 @@ export class TeamSharedMemory implements MemoryAdapter {
       ...(input.facts && input.facts.length > 0 ? { facts: input.facts } : {}),
       ...this.scope(),
     });
+    await this.local.commit(input);
   }
 
   async remember(input: RememberInput): Promise<void> {
     assertBrandId(input.brandId);
-    await this.local.remember(input);
     await this.mcp.callTool("memory_remember", {
       content: input.content,
       kind: input.kind ?? "note",
@@ -97,6 +97,7 @@ export class TeamSharedMemory implements MemoryAdapter {
       tags: input.tags ?? ["motifvox", `brand:${input.brandId}`],
       ...this.scope(),
     });
+    await this.local.remember(input);
   }
 
   async recall(input: { brandId: string; query?: string; limit?: number }): Promise<StoredMemory[]> {
@@ -104,84 +105,102 @@ export class TeamSharedMemory implements MemoryAdapter {
   }
 
   async saveRulebook(rulebook: VoiceRulebook): Promise<void> {
+    assertRulebookVersion(rulebook.version);
     await this.local.saveRulebook(rulebook);
-    const title = `Motifvox voice rulebook ${rulebook.brandId} v${rulebook.version}`;
-    await this.rememberRecord(
-      rulebook.brandId,
-      `motifvox:rulebook:${rulebook.brandId}:v${rulebook.version}`,
-      title,
-      rulebook,
-      "preference",
-    );
-    await this.rememberRecord(
-      rulebook.brandId,
-      `motifvox:rulebook:${rulebook.brandId}:latest`,
-      title,
-      rulebook,
-      "preference",
-    );
-    await this.updateIndex(rulebook.brandId, (index) => {
-      if (!index.rulebookVersions.includes(rulebook.version)) index.rulebookVersions.push(rulebook.version);
-    });
+    try {
+      await this.mirrorRulebook(rulebook);
+    } catch (error) {
+      await this.local.deleteRulebook(rulebook.brandId, rulebook.version);
+      throw error;
+    }
+  }
+
+  async deleteRulebook(brandId: string, version: number): Promise<void> {
+    await this.local.deleteRulebook(brandId, version);
   }
 
   async getRulebook(brandId: string, version?: number): Promise<VoiceRulebook | null> {
+    assertBrandId(brandId);
+    if (version !== undefined) assertRulebookVersion(version);
     const cached = await this.local.getRulebook(brandId, version);
-    if (cached) return cached;
     const subject =
       version === undefined
         ? `motifvox:rulebook:${brandId}:latest`
         : `motifvox:rulebook:${brandId}:v${version}`;
-    const rulebook = await this.pullJson<VoiceRulebook>(subject);
-    if (rulebook) await this.local.saveRulebook(rulebook);
-    return rulebook;
+    const remote = asRulebook(await this.pullJson<unknown>(subject), brandId, version);
+    if (version !== undefined) {
+      if (cached) return cached;
+      if (!remote) return null;
+      await this.local.saveRulebook(remote);
+      return remote;
+    }
+    if (remote && (!cached || remote.version > cached.version)) {
+      try {
+        await this.local.saveRulebook(remote);
+      } catch (error) {
+        if (!(error instanceof MotifvoxError) || error.code !== "version_conflict") throw error;
+      }
+      return remote;
+    }
+    return cached;
   }
 
   async listRulebooks(brandId: string): Promise<VoiceRulebook[]> {
-    const cached = await this.local.listRulebooks(brandId);
-    if (cached.length > 0) return cached;
-    const index = await this.readIndex(brandId);
-    const books: VoiceRulebook[] = [];
+    const local = [...(await this.local.listRulebooks(brandId))];
+    const known = new Set(local.map((rulebook) => rulebook.version));
+    const index = await this.readIndex(brandId, true);
     for (const version of index.rulebookVersions) {
+      if (!Number.isSafeInteger(version) || known.has(version)) continue;
       const rulebook = await this.getRulebook(brandId, version);
-      if (rulebook) books.push(rulebook);
+      if (rulebook) {
+        local.push(rulebook);
+        known.add(rulebook.version);
+      }
     }
-    return books;
+    return local.sort((a, b) => a.version - b.version);
   }
 
-  async saveDraft(draft: Draft): Promise<void> {
-    await this.local.saveDraft(draft);
-    await this.rememberRecord(
-      draft.brandId,
-      `motifvox:draft:${draft.id}`,
-      `Motifvox draft ${draft.id} (${draft.status}, not posted)`,
-      draft,
-    );
-    await this.updateIndex(draft.brandId, (index) => {
-      if (!index.draftIds.includes(draft.id)) index.draftIds.push(draft.id);
-    });
+  async saveDraft(draft: Draft, options?: { ifUpdatedAt?: string }): Promise<void> {
+    const previous = await this.local.getDraft(draft.id);
+    await this.local.saveDraft(draft, options);
+    try {
+      await this.rememberRecord(
+        draft.brandId,
+        `motifvox:draft:${draft.id}`,
+        `Motifvox draft ${draft.id} (${draft.status}, not posted)`,
+        draft,
+      );
+      await this.updateIndex(draft.brandId, (index) => {
+        if (!index.draftIds.includes(draft.id)) index.draftIds.push(draft.id);
+      });
+    } catch (error) {
+      await this.local.deleteDraft(draft.id);
+      if (previous) await this.local.saveDraft(previous);
+      throw error;
+    }
+  }
+
+  async deleteDraft(id: string): Promise<void> {
+    await this.local.deleteDraft(id);
   }
 
   async getDraft(id: string): Promise<Draft | null> {
     const cached = await this.local.getDraft(id);
     if (cached) return cached;
     const draft = await this.pullJson<Draft>(`motifvox:draft:${id}`);
-    if (draft) await this.local.saveDraft(draft);
+    if (!draft || draft.id !== id || !Array.isArray(draft.posts)) return null;
+    await this.local.saveDraft(draft);
     return draft;
   }
 
   async listDrafts(brandId: string, status?: DraftStatus): Promise<Draft[]> {
-    const cached = await this.local.listDrafts(brandId, status);
-    if (cached.length > 0) return cached;
-    const existing = await this.local.listDrafts(brandId);
-    if (existing.length > 0) return status ? existing.filter((draft) => draft.status === status) : existing;
-    const index = await this.readIndex(brandId);
-    const drafts: Draft[] = [];
+    const index = await this.readIndex(brandId, true);
     for (const id of index.draftIds) {
-      const draft = await this.getDraft(id);
-      if (draft && (!status || draft.status === status)) drafts.push(draft);
+      if (typeof id !== "string" || !id) continue;
+      if (await this.local.getDraft(id)) continue;
+      await this.getDraft(id);
     }
-    return drafts;
+    return this.local.listDrafts(brandId, status);
   }
 
   async saveListen(snapshot: ListenSnapshot): Promise<void> {
@@ -290,7 +309,13 @@ export class TeamSharedMemory implements MemoryAdapter {
    * Reject or skip a TeamShared review. Accept is intentionally unsupported:
    * accepting a gated action can run the held tool call.
    */
-  async declineReview(reviewId: string, decision: "reject" | "skip", note?: string): Promise<unknown> {
+  async declineReview(reviewId: string, decision: string, note?: string): Promise<unknown> {
+    if (decision !== "reject" && decision !== "skip") {
+      throw new MotifvoxError(
+        "no_auto_publish",
+        "Phase 1 does not accept TeamShared reviews, because accept can run a held action.",
+      );
+    }
     return this.mcp.callTool("review_decide", {
       review_id: reviewId,
       decision,
@@ -346,20 +371,48 @@ export class TeamSharedMemory implements MemoryAdapter {
     });
   }
 
-  private async readIndex(brandId: string): Promise<BrandIndex> {
-    const cached = this.indexes.get(brandId);
-    if (cached) return cached;
+  private async mirrorRulebook(rulebook: VoiceRulebook): Promise<void> {
+    const title = `Motifvox voice rulebook ${rulebook.brandId} v${rulebook.version}`;
+    await this.rememberRecord(
+      rulebook.brandId,
+      `motifvox:rulebook:${rulebook.brandId}:v${rulebook.version}`,
+      title,
+      rulebook,
+      "preference",
+    );
+    const highest = await this.local.getRulebook(rulebook.brandId);
+    if (highest && highest.version === rulebook.version) {
+      await this.rememberRecord(
+        rulebook.brandId,
+        `motifvox:rulebook:${rulebook.brandId}:latest`,
+        title,
+        rulebook,
+        "preference",
+      );
+    }
+    await this.updateIndex(rulebook.brandId, (index) => {
+      if (!index.rulebookVersions.includes(rulebook.version)) index.rulebookVersions.push(rulebook.version);
+    });
+  }
+
+  private async readIndex(brandId: string, refresh = false): Promise<BrandIndex> {
+    if (!refresh) {
+      const cached = this.indexes.get(brandId);
+      if (cached) return cached;
+    }
     const pulled = await this.pullJson<BrandIndex>(`motifvox:index:${brandId}`);
-    const index = pulled ?? emptyIndex(brandId);
+    const index = unionIndex(emptyIndex(brandId), this.indexes.get(brandId), pulled);
     this.indexes.set(brandId, index);
     return index;
   }
 
   private async updateIndex(brandId: string, mutate: (index: BrandIndex) => void): Promise<void> {
-    const index = await this.readIndex(brandId);
-    mutate(index);
-    this.indexes.set(brandId, index);
-    await this.rememberRecord(brandId, `motifvox:index:${brandId}`, `Motifvox index for ${brandId}`, index);
+    const current = await this.readIndex(brandId, true);
+    mutate(current);
+    const again = await this.pullJson<BrandIndex>(`motifvox:index:${brandId}`);
+    const merged = unionIndex(current, again);
+    this.indexes.set(brandId, merged);
+    await this.rememberRecord(brandId, `motifvox:index:${brandId}`, `Motifvox index for ${brandId}`, merged);
   }
 
   private async pullJson<T>(subject: string): Promise<T | null> {
@@ -372,7 +425,7 @@ export class TeamSharedMemory implements MemoryAdapter {
       ...(this.options.github ? { github: this.options.github } : {}),
     });
     const records = extractRecords(result);
-    const match = records.find((record) => record.subject === subject) ?? records[0];
+    const match = records.find((record) => record.subject === subject);
     if (!match?.content) return null;
     return parseStoredJson<T>(match.content);
   }
@@ -393,6 +446,44 @@ export class TeamSharedMemory implements MemoryAdapter {
 
 export function isTeamSharedMemory(memory: MemoryAdapter): memory is TeamSharedMemory {
   return memory instanceof TeamSharedMemory;
+}
+
+function asRulebook(value: unknown, brandId: string, version?: number): VoiceRulebook | null {
+  if (!value || typeof value !== "object") return null;
+  const rulebook = value as VoiceRulebook;
+  if (rulebook.brandId !== brandId || typeof rulebook.audience !== "string" || !Array.isArray(rulebook.rules)) {
+    return null;
+  }
+  if (!Number.isSafeInteger(rulebook.version) || rulebook.version < 1) return null;
+  if (version !== undefined && rulebook.version !== version) return null;
+  return rulebook;
+}
+
+function unionIndex(...parts: (BrandIndex | null | undefined)[]): BrandIndex {
+  const brandId = parts.find((part) => part?.brandId)?.brandId ?? "";
+  const versions = new Set<number>();
+  const draftIds = new Set<string>();
+  const outcomeIds = new Set<string>();
+  const logIds = new Set<string>();
+  const listenIds = new Set<string>();
+  for (const part of parts) {
+    if (!part) continue;
+    for (const version of part.rulebookVersions ?? []) {
+      if (Number.isSafeInteger(version) && version >= 1) versions.add(version);
+    }
+    for (const id of part.draftIds ?? []) if (typeof id === "string" && id) draftIds.add(id);
+    for (const id of part.outcomeIds ?? []) if (typeof id === "string" && id) outcomeIds.add(id);
+    for (const id of part.logIds ?? []) if (typeof id === "string" && id) logIds.add(id);
+    for (const id of part.listenIds ?? []) if (typeof id === "string" && id) listenIds.add(id);
+  }
+  return {
+    brandId,
+    rulebookVersions: [...versions].sort((a, b) => a - b),
+    draftIds: [...draftIds],
+    outcomeIds: [...outcomeIds],
+    logIds: [...logIds],
+    listenIds: [...listenIds],
+  };
 }
 
 function emptyIndex(brandId: string): BrandIndex {

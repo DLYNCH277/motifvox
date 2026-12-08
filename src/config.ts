@@ -9,6 +9,8 @@ export interface MotifvoxConfig {
   namespace?: string;
   agent: string;
   workParentId?: string;
+  teamsharedUrl?: string;
+  teamsharedKeySet: boolean;
   teamshared?: { mcpUrl: string; apiKey: string };
   xBearerToken?: string;
   llm: { baseUrl: string; apiKey?: string; model: string };
@@ -40,6 +42,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): MotifvoxConfig
     ...(namespace ? { namespace } : {}),
     agent: envStr(env, "MOTIFVOX_AGENT") ?? "motifvox",
     ...(workParentId ? { workParentId } : {}),
+    ...(mcpUrl ? { teamsharedUrl: mcpUrl } : {}),
+    teamsharedKeySet: Boolean(apiKey),
     ...(mcpUrl && apiKey ? { teamshared: { mcpUrl, apiKey } } : {}),
     ...(xBearerToken ? { xBearerToken } : {}),
     llm: {

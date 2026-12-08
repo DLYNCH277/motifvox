@@ -87,9 +87,9 @@ export class XApiV2Client implements XReader {
 
 export function buildKeywordQuery(keywords: string[]): string {
   const parts = keywords
-    .map((keyword) => keyword.trim())
+    .map((keyword) => keyword.replace(/["()]/g, " ").replace(/\s+/g, " ").trim())
     .filter((keyword) => keyword.length > 0)
-    .map((keyword) => (/\s/.test(keyword) ? `"${keyword.replace(/"/g, "")}"` : keyword));
+    .map((keyword) => `"${keyword}"`);
   if (parts.length === 0) {
     throw new MotifvoxError("listen_input", "Provide at least one keyword.");
   }

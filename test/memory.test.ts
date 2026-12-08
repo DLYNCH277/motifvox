@@ -93,10 +93,12 @@ describe("TeamShared adapter", () => {
         count: 1,
       });
       const names = calls.map((call) => call.name);
-      expect(names[0]).toBe("context_prepare");
+      const prepareAt = names.indexOf("context_prepare");
+      const commitAt = names.indexOf("context_commit");
+      expect(prepareAt).toBeGreaterThanOrEqual(0);
+      expect(commitAt).toBeGreaterThan(prepareAt);
       expect(names).toContain("memory_skill_get");
       expect(names).toContain("memory_remember");
-      expect(names.at(-1)).toBe("context_commit");
       const commit = calls.find((call) => call.name === "context_commit");
       expect(commit?.args.session_id).toBe("ses_remote");
       expect(drafts[0]?.readyToPost).toBe(false);

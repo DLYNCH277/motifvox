@@ -1,35 +1,10 @@
 import { assertBrandId, MotifvoxError } from "../errors.js";
-import { htmlToText, truncate } from "../text.js";
+import { truncate } from "../text.js";
 import type { InterviewAnswer, MemoryAdapter, OnboardingInput, VoiceRulebook } from "../types.js";
 import { compileRulebook } from "./compile.js";
+import { fetchWebsiteText } from "./fetch-site.js";
 
-export async function fetchWebsiteText(
-  url: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<string> {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    throw new MotifvoxError("invalid_url", `Website URL is not valid: ${url}`);
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new MotifvoxError("invalid_url", "Website URL must be http or https.");
-  }
-  const response = await fetchImpl(parsed, {
-    method: "GET",
-    headers: {
-      accept: "text/html, text/plain;q=0.9",
-      "user-agent": "Motifvox/0.1 (+https://github.com/DLYNCH277/motifvox)",
-    },
-    redirect: "follow",
-  });
-  if (!response.ok) {
-    throw new MotifvoxError("website_fetch_failed", `Website fetch failed (${response.status}).`);
-  }
-  const body = await response.text();
-  return htmlToText(body).slice(0, 8000);
-}
+export { fetchWebsiteText };
 
 export async function onboard(options: {
   input: OnboardingInput;
@@ -63,7 +38,7 @@ export async function onboard(options: {
     .filter((part) => part && part.trim())
     .join("\n\n");
 
-  const rulebook = compileRulebook(
+  const compiled = compileRulebook(
     {
       ...options.input,
       ...(websiteText ? { websiteText } : {}),
@@ -72,8 +47,7 @@ export async function onboard(options: {
     },
     now(),
   );
-
-  await options.memory.saveRulebook(rulebook);
+  const rulebook = await saveOnboardingRulebook(options.memory, compiled);
   const summary = voiceSummary(rulebook);
   await options.memory.remember({
     brandId: rulebook.brandId,
@@ -96,6 +70,32 @@ export async function onboard(options: {
     ],
   });
   return rulebook;
+}
+
+async function saveOnboardingRulebook(
+  memory: MemoryAdapter,
+  compiled: VoiceRulebook,
+): Promise<VoiceRulebook> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const current = await memory.getRulebook(compiled.brandId);
+    const version = current ? current.version + 1 : 1;
+    const rulebook: VoiceRulebook = {
+      ...compiled,
+      version,
+      previousVersion: current?.version ?? null,
+      id: `rb_${compiled.brandId}_v${version}`,
+      createdAt: current?.createdAt ?? compiled.createdAt,
+    };
+    try {
+      await memory.saveRulebook(rulebook);
+      return rulebook;
+    } catch (error) {
+      if (!(error instanceof MotifvoxError) || error.code !== "version_conflict" || attempt === 2) {
+        throw error;
+      }
+    }
+  }
+  throw new MotifvoxError("version_conflict", "Could not save the onboarding rulebook.");
 }
 
 export function voiceSummary(rulebook: VoiceRulebook): string {

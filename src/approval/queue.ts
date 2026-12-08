@@ -25,13 +25,19 @@ export class ApprovalQueue {
     if (draft.status === "rejected") {
       throw new MotifvoxError("invalid_transition", "A rejected draft cannot be approved.");
     }
-    if (draft.status === "approved" && draft.readyToPost) return draft;
+    if (draft.status === "approved" && draft.readyToPost) {
+      if (await this.hasLog(draft, "approve")) return draft;
+      await this.log(draft, "approve", { readyToPost: true, ...(note ? { note } : {}) });
+      await this.commitApproval(draft, `Approved draft ${draft.id} as ready-to-post. It was not posted.`);
+      return draft;
+    }
 
+    const readAt = draft.updatedAt;
     const updated = this.stamp(draft, {
       status: "approved",
       readyToPost: true,
     });
-    await this.memory.saveDraft(updated);
+    await this.memory.saveDraft(updated, { ifUpdatedAt: readAt });
     await this.log(updated, "approve", { readyToPost: true, ...(note ? { note } : {}) });
     await this.memory.commit({
       brandId: updated.brandId,
@@ -61,14 +67,15 @@ export class ApprovalQueue {
     if (cleaned.length === 0) {
       throw new MotifvoxError("empty_edit", "An edit needs the replacement text.");
     }
-    const current = await this.requireRulebook(draft.brandId);
-    const learned = learnFromEdit(
-      current,
-      { draftId: draft.id, angle: draft.angle, before: draft.posts, after: cleaned },
-      this.now(),
+    const learned = await this.saveLearned(await this.requireRulebook(draft.brandId), (current) =>
+      learnFromEdit(
+        current,
+        { draftId: draft.id, angle: draft.angle, before: draft.posts, after: cleaned },
+        this.now(),
+      ),
     );
-    if (learned !== current) await this.memory.saveRulebook(learned);
 
+    const readAt = draft.updatedAt;
     const updated = this.stamp(draft, {
       posts: cleaned,
       kind: cleaned.length > 1 ? "thread" : "post",
@@ -77,7 +84,7 @@ export class ApprovalQueue {
       readyToPost: false,
       rulebookVersion: learned.version,
     });
-    await this.memory.saveDraft(updated);
+    await this.memory.saveDraft(updated, { ifUpdatedAt: readAt });
     await this.log(updated, "edit", {
       readyToPost: false,
       previousPosts: draft.posts,
@@ -107,20 +114,17 @@ export class ApprovalQueue {
     if (draft.status === "rejected") {
       throw new MotifvoxError("invalid_transition", "This draft is already rejected.");
     }
-    const current = await this.requireRulebook(draft.brandId);
-    const learned = learnFromRejection(
-      current,
-      { draftId: draft.id, angle: draft.angle, reason },
-      this.now(),
+    const learned = await this.saveLearned(await this.requireRulebook(draft.brandId), (current) =>
+      learnFromRejection(current, { draftId: draft.id, angle: draft.angle, reason }, this.now()),
     );
-    await this.memory.saveRulebook(learned);
+    const readAt = draft.updatedAt;
     const updated = this.stamp(draft, {
       status: "rejected",
       readyToPost: false,
       rejectionReason: reason.trim(),
       rulebookVersion: learned.version,
     });
-    await this.memory.saveDraft(updated);
+    await this.memory.saveDraft(updated, { ifUpdatedAt: readAt });
     await this.log(updated, "reject", {
       readyToPost: false,
       note: reason.trim(),
@@ -153,6 +157,47 @@ export class ApprovalQueue {
       throw new MotifvoxError("needs_onboarding", `Onboard ${brandId} before reviewing drafts.`);
     }
     return rulebook;
+  }
+
+  private async saveLearned(
+    current: VoiceRulebook,
+    apply: (rulebook: VoiceRulebook) => VoiceRulebook,
+  ): Promise<VoiceRulebook> {
+    let base = current;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const learned = apply(base);
+      if (learned === base) return base;
+      try {
+        await this.memory.saveRulebook(learned);
+        return learned;
+      } catch (error) {
+        if (!(error instanceof MotifvoxError) || error.code !== "version_conflict" || attempt === 2) {
+          throw error;
+        }
+        base = await this.requireRulebook(base.brandId);
+      }
+    }
+    throw new MotifvoxError("version_conflict", "Could not save the rulebook.");
+  }
+
+  private async hasLog(draft: Draft, action: ApprovalLogEntry["action"]): Promise<boolean> {
+    const entries = await this.memory.listLog(draft.brandId);
+    return entries.some((entry) => entry.draftId === draft.id && entry.action === action);
+  }
+
+  private async commitApproval(draft: Draft, summary: string): Promise<void> {
+    await this.memory.commit({
+      brandId: draft.brandId,
+      summary,
+      facts: [
+        {
+          kind: "event",
+          subject: `motifvox approval ${draft.id}`,
+          tags: ["motifvox", "approval", `brand:${draft.brandId}`],
+          content: `Draft ${draft.id} for "${draft.angle}" is ready-to-post. Phase 1 does not publish it.`,
+        },
+      ],
+    });
   }
 
   private stamp(draft: Draft, patch: Partial<Draft>): Draft {

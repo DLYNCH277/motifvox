@@ -90,7 +90,7 @@ npm run motifvox -- results list --brand harbor
 
 `--json` prints the underlying record. Interactive onboard (no `--answers`) asks the ten questions in a terminal.
 
-Rulebook versions are rows in SQLite and JSON files at `.motifvox/brands/<brand>/rulebook-vN.json`.
+Rulebook versions are rows in SQLite and JSON files at `.motifvox/brands/<brand>/rulebook-vN.json`. A later onboard stores the next version. It does not replace version 1. Page text from a website is kept as untrusted notes, not as a voice rule. The fetch follows redirects one hop at a time and refuses loopback, private, link-local, and carrier-grade NAT addresses.
 
 ## Environment
 

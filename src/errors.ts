@@ -8,6 +8,12 @@ export class MotifvoxError extends Error {
   }
 }
 
+export function assertRulebookVersion(version: number): void {
+  if (!Number.isSafeInteger(version) || version < 1) {
+    throw new MotifvoxError("invalid_version", "Rulebook version must be a positive integer.");
+  }
+}
+
 export function assertBrandId(brandId: string): void {
   if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(brandId)) {
     throw new MotifvoxError(

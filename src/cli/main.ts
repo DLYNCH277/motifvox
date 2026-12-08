@@ -372,8 +372,8 @@ function doctorReport(config: MotifvoxConfig): string {
     `LLM_BASE_URL: ${config.llm.baseUrl}`,
     `LLM_MODEL: ${config.llm.model}`,
     line("X_BEARER_TOKEN", Boolean(config.xBearerToken)),
-    line("TEAMSHARED_MCP_URL", Boolean(config.teamshared)),
-    line("TEAMSHARED_API_KEY", Boolean(config.teamshared)),
+    line("TEAMSHARED_MCP_URL", Boolean(config.teamsharedUrl)),
+    line("TEAMSHARED_API_KEY", config.teamsharedKeySet),
     line("MOTIFVOX_WORK_PARENT_ID", Boolean(config.workParentId)),
     "Phase 1 does not post.",
   ].join("\n");

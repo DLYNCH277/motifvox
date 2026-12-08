@@ -1,7 +1,7 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, resolve, sep } from "node:path";
 
-import { MotifvoxError, assertBrandId } from "../errors.js";
+import { MotifvoxError, assertBrandId, assertRulebookVersion } from "../errors.js";
 import { createId } from "../ids.js";
 import type {
   ApprovalLogEntry,
@@ -216,15 +216,39 @@ export class LocalSqliteMemory implements MemoryAdapter {
 
   async saveRulebook(rulebook: VoiceRulebook): Promise<void> {
     assertBrandId(rulebook.brandId);
-    this.run(
-      `INSERT INTO rulebooks (brand_id, version, json, updated_at) VALUES (?, ?, ?, ?)
-       ON CONFLICT(brand_id, version) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at`,
-      rulebook.brandId,
-      rulebook.version,
-      JSON.stringify(rulebook),
-      rulebook.updatedAt,
-    );
+    assertRulebookVersion(rulebook.version);
+    const payload = JSON.stringify(rulebook);
+    this.transaction(() => {
+      const existing = this.get(
+        "SELECT json FROM rulebooks WHERE brand_id = ? AND version = ?",
+        rulebook.brandId,
+        rulebook.version,
+      );
+      if (existing) {
+        if (text(existing, "json") === payload) return;
+        throw new MotifvoxError(
+          "version_conflict",
+          `Rulebook ${rulebook.brandId} version ${rulebook.version} already exists.`,
+        );
+      }
+      this.run(
+        "INSERT INTO rulebooks (brand_id, version, json, updated_at) VALUES (?, ?, ?, ?)",
+        rulebook.brandId,
+        rulebook.version,
+        payload,
+        rulebook.updatedAt,
+      );
+    });
     this.snapshotRulebook(rulebook);
+  }
+
+  async deleteRulebook(brandId: string, version: number): Promise<void> {
+    assertBrandId(brandId);
+    assertRulebookVersion(version);
+    this.run("DELETE FROM rulebooks WHERE brand_id = ? AND version = ?", brandId, version);
+    if (!this.snapshotDir) return;
+    const file = this.snapshotPath(brandId, version);
+    if (existsSync(file)) unlinkSync(file);
   }
 
   async getRulebook(brandId: string, version?: number): Promise<VoiceRulebook | null> {
@@ -246,23 +270,48 @@ export class LocalSqliteMemory implements MemoryAdapter {
       .map((row) => parseJson<VoiceRulebook>(row.json, "rulebook"));
   }
 
-  async saveDraft(draft: Draft): Promise<void> {
+  async saveDraft(draft: Draft, options?: { ifUpdatedAt?: string }): Promise<void> {
     assertBrandId(draft.brandId);
-    this.run(
-      `INSERT INTO drafts (id, brand_id, status, angle, updated_at, json) VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         brand_id = excluded.brand_id,
-         status = excluded.status,
-         angle = excluded.angle,
-         updated_at = excluded.updated_at,
-         json = excluded.json`,
-      draft.id,
-      draft.brandId,
-      draft.status,
-      draft.angle,
-      draft.updatedAt,
-      JSON.stringify(draft),
-    );
+    const payload = JSON.stringify(draft);
+    this.transaction(() => {
+      const existing = this.get("SELECT updated_at FROM drafts WHERE id = ?", draft.id);
+      if (!existing) {
+        this.run(
+          "INSERT INTO drafts (id, brand_id, status, angle, updated_at, json) VALUES (?, ?, ?, ?, ?, ?)",
+          draft.id,
+          draft.brandId,
+          draft.status,
+          draft.angle,
+          draft.updatedAt,
+          payload,
+        );
+        return;
+      }
+      const updatedAt = text(existing, "updated_at");
+      if (options?.ifUpdatedAt && updatedAt !== options.ifUpdatedAt) {
+        throw new MotifvoxError("draft_conflict", `Draft ${draft.id} changed since it was read.`);
+      }
+      if (!options?.ifUpdatedAt && updatedAt >= draft.updatedAt) return;
+      const changes = this.run(
+        `UPDATE drafts
+         SET brand_id = ?, status = ?, angle = ?, updated_at = ?, json = ?
+         WHERE id = ? AND updated_at = ?`,
+        draft.brandId,
+        draft.status,
+        draft.angle,
+        draft.updatedAt,
+        payload,
+        draft.id,
+        options?.ifUpdatedAt ?? updatedAt,
+      );
+      if (changes === 0) {
+        throw new MotifvoxError("draft_conflict", `Draft ${draft.id} changed since it was read.`);
+      }
+    });
+  }
+
+  async deleteDraft(id: string): Promise<void> {
+    this.run("DELETE FROM drafts WHERE id = ?", id);
   }
 
   async getDraft(id: string): Promise<Draft | null> {
@@ -349,16 +398,43 @@ export class LocalSqliteMemory implements MemoryAdapter {
 
   private snapshotRulebook(rulebook: VoiceRulebook): void {
     if (!this.snapshotDir) return;
-    const dir = join(this.snapshotDir, "brands", rulebook.brandId);
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(
-      join(dir, `rulebook-v${rulebook.version}.json`),
-      `${JSON.stringify(rulebook, null, 2)}\n`,
-    );
+    const file = this.snapshotPath(rulebook.brandId, rulebook.version);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, `${JSON.stringify(rulebook, null, 2)}\n`);
   }
 
-  private run(sql: string, ...params: SqlValue[]): void {
-    this.db.prepare(sql).run(...params);
+  private snapshotPath(brandId: string, version: number): string {
+    assertBrandId(brandId);
+    assertRulebookVersion(version);
+    if (!this.snapshotDir) {
+      throw new MotifvoxError("invalid_version", "No snapshot directory is configured.");
+    }
+    const dir = resolve(this.snapshotDir, "brands", brandId);
+    const file = resolve(dir, `rulebook-v${version}.json`);
+    if (file !== dir && !file.startsWith(dir + sep)) {
+      throw new MotifvoxError("invalid_version", "Rulebook snapshot path left the data directory.");
+    }
+    return file;
+  }
+
+  private transaction(work: () => void): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      work();
+      this.db.exec("COMMIT");
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // The transaction is already closed.
+      }
+      throw error;
+    }
+  }
+
+  private run(sql: string, ...params: SqlValue[]): number {
+    const result = this.db.prepare(sql).run(...params) as { changes?: number };
+    return Number(result.changes ?? 0);
   }
 
   private get(sql: string, ...params: SqlValue[]): Record<string, unknown> | undefined {

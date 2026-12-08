@@ -52,6 +52,7 @@ describe("CLI", () => {
         MOTIFVOX_MEMORY: "local",
         LLM_API_KEY: "sk-test-secret-value",
         X_BEARER_TOKEN: "x-secret-token",
+        TEAMSHARED_MCP_URL: "https://mcp.example.test/mcp",
         TEAMSHARED_API_KEY: "ts-secret",
       },
       stdout: (chunk) => stdout.push(chunk),
@@ -61,9 +62,12 @@ describe("CLI", () => {
     expect(code).toBe(0);
     expect(text).toContain("LLM_API_KEY: set");
     expect(text).toContain("X_BEARER_TOKEN: set");
-    expect(text).toContain("TEAMSHARED_API_KEY: missing");
+    expect(text).toContain("TEAMSHARED_MCP_URL: set");
+    expect(text).toContain("TEAMSHARED_API_KEY: set");
     expect(text).not.toContain("sk-test-secret-value");
     expect(text).not.toContain("x-secret-token");
+    expect(text).not.toContain("ts-secret");
+    expect(text).not.toContain("mcp.example.test");
     expect(text).toContain("Phase 1 does not post.");
   });
 });

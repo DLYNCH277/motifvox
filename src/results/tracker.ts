@@ -45,7 +45,7 @@ export async function recordOutcome(
     kind: "event",
     subject: `motifvox outcome ${outcome.draftId}`,
     tags: ["motifvox", "outcome", `brand:${outcome.brandId}`],
-    content: `Angle "${outcome.angle}": signups ${outcome.signups ?? 0}, leads ${outcome.leads ?? 0}, likes ${outcome.likes ?? 0}.`,
+    content: `Angle "${outcome.angle}": signups ${metricLabel(outcome.signups)}, leads ${metricLabel(outcome.leads)}, likes ${metricLabel(outcome.likes)}.`,
   });
   await memory.commit({
     brandId: outcome.brandId,
@@ -55,7 +55,7 @@ export async function recordOutcome(
         kind: "event",
         subject: `motifvox outcome ${outcome.angle}`,
         tags: ["motifvox", "outcome", `brand:${outcome.brandId}`],
-        content: `signups=${outcome.signups ?? 0} leads=${outcome.leads ?? 0} likes=${outcome.likes ?? 0}`,
+        content: `signups=${metricLabel(outcome.signups)} leads=${metricLabel(outcome.leads)} likes=${metricLabel(outcome.likes)}`,
       },
     ],
   });
@@ -86,6 +86,10 @@ export function summarizeByAngle(outcomes: PostOutcome[]): AngleSummary[] {
   return [...grouped.values()].sort(
     (a, b) => b.signups - a.signups || b.leads - a.leads || b.likes - a.likes || a.angle.localeCompare(b.angle),
   );
+}
+
+function metricLabel(value: number | null): string {
+  return value === null ? "not recorded" : String(value);
 }
 
 function metric(value: number | null | undefined, name: string): number | null {

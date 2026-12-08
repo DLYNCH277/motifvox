@@ -221,7 +221,9 @@ export interface MemoryAdapter {
   getRulebook(brandId: string, version?: number): Promise<VoiceRulebook | null>;
   listRulebooks(brandId: string): Promise<VoiceRulebook[]>;
 
-  saveDraft(draft: Draft): Promise<void>;
+  saveDraft(draft: Draft, options?: { ifUpdatedAt?: string }): Promise<void>;
+  deleteDraft(id: string): Promise<void>;
+  deleteRulebook(brandId: string, version: number): Promise<void>;
   getDraft(id: string): Promise<Draft | null>;
   listDrafts(brandId: string, status?: DraftStatus): Promise<Draft[]>;
 

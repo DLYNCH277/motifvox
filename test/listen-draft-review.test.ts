@@ -61,7 +61,7 @@ describe("market listening", () => {
   });
 
   it("builds a read-only keyword query and maps X API payloads", async () => {
-    expect(buildKeywordQuery(["voice drift", "memory"])).toBe('("voice drift" OR memory) -is:retweet');
+    expect(buildKeywordQuery(["voice drift", "memory"])).toBe('("voice drift" OR "memory") -is:retweet');
     const calls: { url: string; method: string; authorization: string }[] = [];
     let searches = 0;
     const client = new XApiV2Client({
