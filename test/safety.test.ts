@@ -8,7 +8,7 @@ import { TeamSharedMemory } from "../src/memory/teamshared.js";
 import type { Draft, McpTransport } from "../src/index.js";
 import type { XPost, XReader } from "../src/types.js";
 import { answersFromMap, compileRulebook } from "../src/voice/compile.js";
-import { fetchWebsiteText } from "../src/voice/fetch-site.js";
+import { fetchWebsiteText, WEBSITE_USER_AGENT } from "../src/voice/fetch-site.js";
 import { learnFromEdit } from "../src/voice/learn.js";
 import { onboard } from "../src/voice/onboard.js";
 import { sampleAnswerMap, sampleAnswers } from "./helpers.js";
@@ -76,8 +76,12 @@ describe("review fixes", () => {
     await expect(
       fetchWebsiteText(
         "http://public.test/start",
-        async (url) => {
+        async (url, init) => {
           calls.push(String(url));
+          const headers = new Headers(init?.headers);
+          expect(headers.get("user-agent")).toBe(WEBSITE_USER_AGENT);
+          expect(headers.get("user-agent")).toBe("Motifvox/0.1.0");
+          expect(headers.get("user-agent")).not.toMatch(/github|https?:|@/i);
           return new Response(null, {
             status: 302,
             headers: { location: "http://169.254.169.254/latest" },

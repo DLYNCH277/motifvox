@@ -204,11 +204,11 @@ async function callTeamShared(
   } catch (error) {
     if (isLookup(name) && isAbsent(error)) return null;
     const message = error instanceof Error ? error.message : String(error);
-    throw partialFailure(message, created);
+    throw partialFailure(message, created, error);
   }
   if (isLookup(name) && isAbsent(result)) return null;
   const failure = teamSharedFailure(result);
-  if (failure) throw partialFailure(failure, created);
+  if (failure) throw partialFailure(failure, created, result);
   return result;
 }
 
@@ -248,13 +248,17 @@ function errorMessages(record: Record<string, unknown>): string[] {
   return messages;
 }
 
-function partialFailure(message: string, created: string[]): MotifvoxError {
+function partialFailure(message: string, created: string[], source?: unknown): MotifvoxError {
   const done = created.length > 0 ? `Already created: ${created.join("; ")}.` : "Nothing was written.";
   const undo =
     created.length > 0
       ? " If something was created, run motifvox uninstall --apply to pause the agent and turn the routine off."
       : "";
-  return new MotifvoxError("teamshared_rejected", `TeamShared said: ${message} ${done}${undo}`);
+  const hint =
+    source !== undefined && teamSharedStatusCode(source) === "forbidden"
+      ? " A tsk_ key is an agent seat and cannot install. The dry run still works. A real install needs an org admin, for example through the TeamShared connector as the org owner."
+      : "";
+  return new MotifvoxError("teamshared_rejected", `TeamShared said: ${message} ${done}${undo}${hint}`);
 }
 
 function validationSummary(result: unknown): string {
