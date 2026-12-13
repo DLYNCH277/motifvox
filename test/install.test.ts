@@ -3,7 +3,15 @@ import { describe, expect, it } from "vitest";
 import { runCli } from "../src/cli/main.js";
 import { draftWorkArgs, SKILLS, TOOL_PATTERNS, assertSafeToolPatterns } from "../src/install/catalog.js";
 import { installMotifvox, uninstallMotifvox } from "../src/install/install.js";
-import type { McpTransport } from "../src/memory/mcp.js";
+import { interpretToolResult, type McpTransport } from "../src/memory/mcp.js";
+
+/** Throws the same MotifvoxError the MCP connection throws for a tool error. */
+function missingTool(message: string): never {
+  return interpretToolResult({
+    isError: true,
+    content: [{ type: "text", text: message }],
+  }) as never;
+}
 
 function installServer() {
   const calls: { name: string; args: Record<string, unknown> }[] = [];
@@ -181,20 +189,21 @@ describe("TeamShared installer", () => {
     expect(calls.some((call) => call.name === "memory_skill_set")).toBe(false);
   });
 
-  it("treats unknown_agent as not installed yet and does not mention uninstall on a dry run", async () => {
+  it("treats a wrapped unknown_agent as not installed yet and does not mention uninstall on a dry run", async () => {
     const slugs: string[] = [];
     const transport: McpTransport = {
       async callTool(name, args) {
         if (name === "agent_import") return { ok: true, applied: false, action: "create" };
         if (name === "agent_get") {
           slugs.push(String(args.slug));
-          return {
-            code: "unknown_agent",
-            message: "no agent record 'agent-motifvox' in this org; list them with agent_list",
-          };
+          missingTool("unknown_agent: no agent record 'agent-motifvox' in this org; list them with agent_list");
         }
-        if (name === "memory_skill_get") return { code: "unknown_skill", message: `No active skill named '${String(args.name)}'` };
-        if (name === "memory_playbook_get") return { code: "unknown_playbook", message: "no active playbook" };
+        if (name === "memory_skill_get") {
+          missingTool(`unknown_skill: No active skill named '${String(args.name)}'`);
+        }
+        if (name === "memory_playbook_get") {
+          missingTool("unknown_playbook: no active playbook named 'motifvox'");
+        }
         if (name === "secret_list") return { secrets: [] };
         throw new Error(`unexpected ${name}`);
       },
@@ -203,6 +212,7 @@ describe("TeamShared installer", () => {
     expect(slugs).toEqual(["agent-motifvox"]);
     expect(result.text).toMatch(/Agent record: create it/);
     expect(result.text).toMatch(/Skill motifvox-onboard: create/);
+    expect(result.text).toMatch(/Playbook .+: create/);
     expect(result.text).not.toMatch(/uninstall/);
     expect(result.applied).toBe(false);
   });

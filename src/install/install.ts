@@ -218,8 +218,7 @@ export function teamSharedFailure(result: unknown): string | null {
   if (!record) return null;
   const status = typeof record.status === "string" ? record.status.toLowerCase() : "";
   const errorField = record.error;
-  const nested = jsonRecord(errorField);
-  const code = typeof record.code === "string" ? record.code : nested && typeof nested.code === "string" ? nested.code : "";
+  const code = teamSharedStatusCode(record);
   const failed =
     record.ok === false ||
     record.isError === true ||
@@ -366,29 +365,64 @@ const ABSENT_CODES = new Set([
   "playbook_not_found",
 ]);
 
-const LOOKUP_TOOLS = new Set(["agent_get", "memory_skill_get", "memory_playbook_get", "agent_routine_list"]);
+const LOOKUP_TOOLS = new Set([
+  "agent_get",
+  "memory_skill_get",
+  "memory_playbook_get",
+  "memory_procedure_get",
+  "agent_routine_get",
+  "agent_routine_list",
+]);
 
 function isLookup(name: string): boolean {
   return LOOKUP_TOOLS.has(name);
 }
 
-/** Missing agent, skill, playbook, or routine. The error code wins over the message. */
+/** Missing agent, skill, playbook, procedure, or routine. */
 function isAbsent(value: unknown): boolean {
-  const code = replyCode(value);
-  if (code && ABSENT_CODES.has(code)) return true;
-  if (code && !ABSENT_CODES.has(code) && code !== "error") return false;
+  const code = teamSharedStatusCode(value);
+  if (ABSENT_CODES.has(code)) return true;
+  if (code && !isWrapperCode(code)) return false;
   const message = value instanceof Error ? value.message : typeof value === "string" ? value : JSON.stringify(value ?? "");
-  return /no agent record|no active skill named|no active playbook|no active procedure|routine not found|not found|unknown skill|unknown playbook/i.test(
+  return /no agent record|no active skill named|no active playbook|no active procedure|no active routine|routine not found|not found|unknown skill|unknown playbook|unknown procedure|unknown routine/i.test(
     message,
   );
 }
 
-function replyCode(value: unknown): string {
+/**
+ * Status code for a TeamShared reply or thrown tool error.
+ * Connection wrappers such as mcp_tool_error keep the real code in the message (`unknown_agent: ...`).
+ */
+function teamSharedStatusCode(value: unknown): string {
+  const outer = outerCode(value);
+  if (isWrapperCode(outer)) return leadingCode(messageOf(value)) || outer;
+  if (outer) return outer;
+  return leadingCode(messageOf(value));
+}
+
+function isWrapperCode(code: string): boolean {
+  return code === "error" || code.startsWith("mcp_");
+}
+
+function outerCode(value: unknown): string {
+  if (value instanceof MotifvoxError) return value.code.toLowerCase();
   const record = jsonRecord(value);
   const nested = record ? jsonRecord(record.error) : null;
   const coded = stringField(record ?? {}, ["code"]) || stringField(nested ?? {}, ["code"]);
   if (coded && /^[a-z][a-z0-9_]*$/i.test(coded)) return coded.toLowerCase();
-  const message = value instanceof Error ? value.message : typeof record?.message === "string" ? record.message : "";
+  return "";
+}
+
+function messageOf(value: unknown): string {
+  if (value instanceof Error) return value.message;
+  const record = jsonRecord(value);
+  if (typeof record?.message === "string") return record.message;
+  const nested = record ? jsonRecord(record.error) : null;
+  if (typeof nested?.message === "string") return nested.message;
+  return typeof value === "string" ? value : "";
+}
+
+function leadingCode(message: string): string {
   const prefixed = message.match(/^([a-z][a-z0-9_]*)\s*:/i);
   return prefixed?.[1]?.toLowerCase() ?? "";
 }
