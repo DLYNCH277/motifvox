@@ -4,11 +4,16 @@ Motifvox is a voice-first marketing assistant that lives inside TeamShared. It l
 
 ## Add Motifvox to your TeamShared
 
-You need a TeamShared org where you are an admin, and a TeamShared API key. The key is a bearer token that starts with `tsk_`.
+You need a TeamShared org and a TeamShared API key. The key is a bearer token that starts with `tsk_`.
+
+A `tsk_` key issued as an agent seat does not have org admin. It can run the dry run below. `install --apply` returns `forbidden` with that key. The tool is working. A real install needs an org admin, for example installing through the TeamShared connector while signed in as the org owner.
+
+### Get the code
 
 On your computer, with Node 22 or newer:
 
 ```bash
+git clone https://github.com/DLYNCH277/motifvox.git && cd motifvox
 npm install
 cp .env.example .env
 ```
@@ -58,6 +63,8 @@ Each saved draft shows a gate: a fact from your list, a first line about the rea
 
 A draft run is one short pass on a small model plus about 15 TeamShared tool calls, not the 60-plus calls an early live run used. On a mini model that is typically a few cents. The default cap is $5 per month, which covers many of those runs. Exact router prices were not measured here.
 
+When Motifvox runs as an agent inside TeamShared, it uses TeamShared's model router. Those runs need router credits in the TeamShared org. `insufficient_credits` means the org is out of router credits. That is separate from `LLM_API_KEY`, which only the CLI uses when you run commands such as `draft` on your computer.
+
 Motifvox never posts, publishes, or sends mail. `message_send` only replies in the TeamShared Inbox. The org soul is not used as the brand voice. Voice memories are stored as notes, not preferences, because TeamShared copies preferences into the soul that every agent sees.
 
 `npm run motifvox -- uninstall` shows the plan. `--apply` pauses the agent and turns the routine off. Skills, playbooks, memories, Work items, and Vault secrets are not deleted.
@@ -70,7 +77,7 @@ Motifvox never posts, publishes, or sends mail. `message_send` only replies in t
 
 **Can I install it twice?** Yes. The second run changes only what is different.
 
-**Who can install it?** An org admin. The API key must be allowed to manage agents.
+**Who can install it?** An org admin. A `tsk_` key from an agent seat can dry-run `motifvox install`, but `install --apply` returns `forbidden` because that seat cannot change the org. Install as an org admin, for example through the TeamShared connector while signed in as the org owner.
 
 **What if the spend cap is $0?** The agent refuses every run. Set a cap above zero.
 
@@ -132,6 +139,7 @@ import {
 Node 22 or newer. Fill in `TEAMSHARED_MCP_URL` and `TEAMSHARED_API_KEY` before any command other than `doctor`.
 
 ```bash
+git clone https://github.com/DLYNCH277/motifvox.git && cd motifvox
 npm install
 cp .env.example .env
 npm test
@@ -170,8 +178,8 @@ Copy `.env.example`. Blank values are ignored. Do not commit `.env`.
 | Variable | Required | Purpose |
 | --- | --- | --- |
 | `MOTIFVOX_BRAND_ID` | no | Default for `--brand` |
-| `LLM_API_KEY` | for `draft` | OpenAI-compatible bearer token |
-| `LLM_BASE_URL` | no | Default `https://api.openai.com/v1` |
+| `LLM_API_KEY` | for `draft` | Bearer token for the CLI's model host. Not used by the agent inside TeamShared |
+| `LLM_BASE_URL` | no | Any OpenAI-compatible host. Default `https://api.openai.com/v1` |
 | `LLM_MODEL` | no | Default `gpt-4o-mini` |
 | `X_BEARER_TOKEN` | for `listen` | X API v2 app-only bearer. Reads only |
 | `TEAMSHARED_MCP_URL` | yes, except `doctor` | Streamable HTTP endpoint. `https://teamshared.com/mcp`, or `https://teamshared.com/o/ORG_SLUG/mcp` to pin one org |
@@ -181,6 +189,13 @@ Copy `.env.example`. Blank values are ignored. Do not commit `.env`.
 | `MOTIFVOX_REPO` | no | Workspace slug tag |
 | `MOTIFVOX_AGENT` | no | Leave unset. The API key's agent owns the session. Setting a different name is rejected |
 | `MOTIFVOX_WORK_PARENT_ID` | no | When set, approve also opens a TeamShared `external_send` gate. The gate does not post |
+
+`LLM_BASE_URL` can point at any OpenAI-compatible host, including a free or local model. Ollama's OpenAI-compatible endpoint is `http://127.0.0.1:11434/v1`. OpenRouter is `https://openrouter.ai/api/v1`. The CLI still needs `LLM_API_KEY` set to whatever that host accepts.
+
+```bash
+LLM_BASE_URL=http://127.0.0.1:11434/v1
+LLM_MODEL=llama3.2
+```
 
 `motifvox doctor` prints `set` or `missing` and does not echo secret values.
 

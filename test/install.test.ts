@@ -228,6 +228,35 @@ describe("TeamShared installer", () => {
     expect(names).not.toContain("memory_procedure_get");
   });
 
+  it("explains forbidden when install --apply is refused", async () => {
+    const transport: McpTransport = {
+      async callTool(name, args) {
+        if (name === "agent_import" && args.apply === true) throwLive("forbidden", "forbidden: org admin required");
+        if (name === "agent_import") return { ok: true, applied: false, action: "create" };
+        if (name === "agent_get") throwLive("unknown_agent", AGENT_MISSING_TEXT);
+        if (name === "memory_skill_get") throwLive("bad_request", missingSkillText(String(args.name)));
+        if (name === "memory_playbook_get") return EMPTY_PLAYBOOK;
+        if (name === "secret_list" && args.kind === "org") throwLive("agent_seat_refused", ORG_VAULT_REFUSED_TEXT);
+        if (name === "secret_list") return AGENT_VAULT_EMPTY;
+        if (name === "agent_update" || name === "agent_routine_set") return { ok: true };
+        throw new Error(`unexpected ${name}`);
+      },
+    };
+    const stderr: string[] = [];
+    const code = await runCli(["install", "--apply"], {
+      env: { TEAMSHARED_MCP_URL: "https://mcp.example.test/mcp", TEAMSHARED_API_KEY: "tsk_test" },
+      transport,
+      stdout: () => undefined,
+      stderr: (chunk) => stderr.push(chunk),
+    });
+    expect(code).toBe(1);
+    const text = stderr.join("");
+    expect(text).toMatch(/forbidden/);
+    expect(text).toMatch(/agent seat/);
+    expect(text).toMatch(/dry run still works/i);
+    expect(text).toMatch(/org admin/);
+  });
+
   it("does not treat a general bad_request as a missing skill", async () => {
     const transport: McpTransport = {
       async callTool(name) {

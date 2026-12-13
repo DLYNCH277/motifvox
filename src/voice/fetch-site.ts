@@ -6,6 +6,9 @@ import { isIP } from "node:net";
 import { MotifvoxError } from "../errors.js";
 import { htmlToText } from "../text.js";
 
+/** Sent with website fetches. No account, handle, or link. */
+export const WEBSITE_USER_AGENT = "Motifvox/0.1.0";
+
 const MAX_REDIRECTS = 3;
 const MAX_BYTES = 1_000_000;
 const TIMEOUT_MS = 8_000;
@@ -15,6 +18,14 @@ const BLOCKED_HOSTS = new Set([
   "metadata.google.internal",
   "metadata.google.com",
 ]);
+
+function websiteHeaders(host?: string): Record<string, string> {
+  return {
+    ...(host ? { host } : {}),
+    accept: "text/html, text/plain;q=0.9",
+    "user-agent": WEBSITE_USER_AGENT,
+  };
+}
 
 export type HostLookup = (host: string) => Promise<string[]>;
 
@@ -37,10 +48,7 @@ export async function fetchWebsiteText(
             method: "GET",
             redirect: "manual",
             signal: AbortSignal.timeout(TIMEOUT_MS),
-            headers: {
-              accept: "text/html, text/plain;q=0.9",
-              "user-agent": "Motifvox/0.1 (+https://github.com/DLYNCH277/motifvox)",
-            },
+            headers: websiteHeaders(),
           });
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get("location");
@@ -117,11 +125,7 @@ export async function pinnedGet(target: URL, addresses: string[]): Promise<Respo
     port: target.port || (target.protocol === "https:" ? 443 : 80),
     path: `${target.pathname}${target.search}` || "/",
     method: "GET",
-    headers: {
-      host: target.host,
-      accept: "text/html, text/plain;q=0.9",
-      "user-agent": "Motifvox/0.1 (+https://github.com/DLYNCH277/motifvox)",
-    },
+    headers: websiteHeaders(target.host),
     timeout: TIMEOUT_MS,
     lookup: (_hostname: string, opts: unknown, callback?: (err: NodeJS.ErrnoException | null, address: string, family: number) => void) => {
       const done = typeof opts === "function" ? (opts as (err: NodeJS.ErrnoException | null, address: string, family: number) => void) : callback;
