@@ -10,7 +10,7 @@ The core is a TypeScript library. A later web app (Next.js on Vercel) and a publ
 
 1. **Onboard.** A website URL, sample posts, and an optional X handle, then a 10-question interview. The result is a versioned rulebook: do and don't rules, banned words and phrases, an on-voice / off-voice pair, plus audience and offer notes.
 2. **Learn from edits.** An edit or a rejection writes a new rulebook version and records which draft it came from.
-3. **Remember.** TeamShared is the only store for the rulebook, drafts, reviews, listens, and results. `context_prepare` runs before a generation turn. `context_commit` and `memory_remember` run after. If TeamShared is not configured or cannot be reached, every command except `doctor` stops before it writes anything.
+3. **Remember.** TeamShared is the only store for the rulebook, drafts, reviews, listens, and results. A turn opens a session, then `context_prepare`, then `context_commit`. Record saves use `memory_remember`. If TeamShared is not configured or cannot be reached, every command except `doctor` stops before it writes anything.
 4. **Listen on X.** Read-only recent search and user timelines. Posts are clustered into themes and pain points and saved to memory. Reddit is out of scope.
 5. **Draft.** Single posts and short threads for one angle, checked by a linter that flags banned words, off-voice patterns, and length, and scores the draft.
 6. **Review.** Approve, edit, or reject. There is no auto-publish path.
@@ -116,19 +116,26 @@ Copy `.env.example`. Blank values are ignored. Do not commit `.env`.
 
 | When | Tool |
 | --- | --- |
-| Before drafting or another turn | `context_prepare`, then `memory_skill_get` for `motifvox-voice-<brand>` and `motifvox-voice` |
-| After a turn | `context_commit` |
+| Before a turn | `memory_session_open`, then `context_prepare` with `enrich: false`, then `memory_skill_get` for `motifvox-voice-<brand>` and `motifvox-voice` |
+| After a turn | `context_commit`. Facts on that call are stored by TeamShared. Motifvox does not write them again |
 | When a rulebook, draft, listen snapshot, review, or result is saved | `memory_remember` |
-| When a record is read back | `memory_recall` by exact subject, or by tags for a list |
+| When a record is read back | `memory_recall` by exact subject, or by tags for a list. `k` is explicit. There is no next page |
+| When a recall body is shortened for size | `context_retrieve` with the returned ref |
 | `motifvox agent register` | `agent_create` |
 | Approve, only if `MOTIFVOX_WORK_PARENT_ID` is set | `request_gated_approval` with gate `external_send` |
 | `motifvox review external --decision reject\|skip` | `review_decide` |
 
 Accepting a TeamShared review is not implemented. Accept can run a held tool call, and Phase 1 does not run external actions.
 
-TeamShared is the source of truth. Motifvox does not keep a SQLite database. Each record is a TeamShared memory with a stable subject and tags (`motifvox`, `brand:<id>`, and the kind). The same subject can exist more than once. A read keeps the newest `updatedAt`, and for a draft it prefers approved over pending when the timestamps match. A recall hit is kept only when its subject and brand tag are the brand that was asked for.
+TeamShared is the source of truth. Motifvox does not keep a SQLite database. Each record is a TeamShared memory with a lowercase subject and tags (`motifvox`, `brand:<id>`, and the kind). Writing the same subject again supersedes the old row. Recall without `include_superseded` returns the active row. Rows have `created_at` and no `updated_at`. If more than one active row comes back, Motifvox keeps the newest `created_at`.
 
-Rulebook versions are separate subjects. `:latest` is written from the highest version that is actually stored, so a failed follow-up write cannot hide a newer version behind an older pointer. Listings ask memory_recall for up to 50 rows and follow `offset` until a short page. They also read every id on the fullest brand index. The MCP client only calls the tools in the table above, and it refuses a tool whose name would send or post. X, the model, and TeamShared calls time out. Scraped page text and X excerpts go in a delimited untrusted block of the user message. A missing signup, lead, or like stays "not recorded" in the angle totals. An X body with no `data` array is an error, not zero posts.
+A recall hit is kept only when the subject, brand tag, and kind belong to the brand that was asked for. `filter_relaxed: true` means the filter matched nothing, so the whole reply is ignored. Work items and working-memory turns are ignored. Motifvox does not ask for `scope: ["all"]`.
+
+`memory_recall` has no cursor or offset. Every list asks for 500 rows. If that many come back, Motifvox asks again with a larger `k` and warns. `truncated: ["records"]` means the body was shortened for size. The full body is loaded with `context_retrieve(ref)`. That is not another page.
+
+Rulebook versions are separate subjects. `:latest` is written from the highest version that is actually stored, so a failed follow-up write cannot hide a newer version behind an older pointer. Listings also read the brand index. The MCP client only calls the tools in the table above, and it refuses a tool whose name would send or post. X, the model, and TeamShared calls time out. Scraped page text and X excerpts go in a delimited untrusted block of the user message. A missing signup, lead, or like stays "not recorded" in the angle totals. An X body with no `data` array is an error, not zero posts.
+
+A turn opens a session, prepares with `enrich: false` (Motifvox loads the brand itself), then commits. Facts passed to `context_commit` are already saved. Motifvox does not call `memory_remember` for those same facts.
 
 `doctor` is the only command that runs without TeamShared. It reports whether the URL and key are set, and whether a configured server can be reached, and it does not print those secrets. Every other command stops with a clear error, before any write, if either value is missing or TeamShared cannot be reached.
 

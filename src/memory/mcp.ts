@@ -7,6 +7,8 @@ const REQUEST_TIMEOUT_MS = 20_000;
 const ALLOWED_TOOLS = new Set([
   "context_prepare",
   "context_commit",
+  "context_retrieve",
+  "memory_session_open",
   "memory_remember",
   "memory_recall",
   "memory_skill_get",

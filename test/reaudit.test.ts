@@ -55,28 +55,19 @@ describe("re-audit of the TeamShared-only store", () => {
     }
   });
 
-  it("returns the newer approved copy when an older pending copy shares the subject", async () => {
-    const { memory } = fakeTeamShared();
+  it("keeps the second save when the same subject is written again", async () => {
+    const fake = fakeTeamShared();
     try {
-      await memory.saveDraft(draft({ status: "pending", updatedAt: "2026-12-08T00:00:00.000Z" }));
-      await memory.saveDraft(
+      await fake.memory.saveDraft(draft({ status: "pending", updatedAt: "2026-12-08T00:00:00.000Z" }));
+      await fake.memory.saveDraft(
         draft({ status: "approved", readyToPost: true, updatedAt: "2026-12-09T00:00:00.000Z" }),
       );
-      expect((await memory.getDraft("dft_1"))?.status).toBe("approved");
+      const active = fake.rows.filter((row) => row.subject === "motifvox:draft:dft_1" && row.status === "active");
+      expect(active).toHaveLength(1);
+      expect(fake.rows.some((row) => row.status === "superseded")).toBe(true);
+      expect((await fake.memory.getDraft("dft_1"))?.status).toBe("approved");
     } finally {
-      memory.close();
-    }
-  });
-
-  it("prefers an approved copy over a pending copy when the timestamps match", async () => {
-    const { memory } = fakeTeamShared();
-    try {
-      const at = "2026-12-08T00:00:00.000Z";
-      await memory.saveDraft(draft({ status: "pending", updatedAt: at }));
-      await memory.saveDraft(draft({ status: "approved", readyToPost: true, updatedAt: at }));
-      expect((await memory.getDraft("dft_1"))?.status).toBe("approved");
-    } finally {
-      memory.close();
+      fake.memory.close();
     }
   });
 
