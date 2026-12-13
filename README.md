@@ -42,11 +42,15 @@ Listening to X is optional. In Settings > Security > Vault, add a secret named `
 
 **Onboard a brand.** In Inbox, choose New message and write to Motifvox. Ask it to learn a brand, and answer its questions (who it is for, the offer, how posts should sound, words to avoid, and a couple of examples). Or open Playbooks and click Launch run on `motifvox-onboard-brand`.
 
-**Draft.** Message Motifvox, for example: "Draft 3 posts for Harbor about why the voice drifts between sessions." You get single posts unless you ask for a thread: "Draft 3 posts, and include one thread." Or click Launch run on `motifvox-weekly-drafts`.
+**Draft.** Message Motifvox, for example: "Draft 3 posts for Harbor about a leak that started after dinner." You get two or three posts, each with a different shape. Single posts unless you ask for a thread. Or click Launch run on `motifvox-weekly-drafts`. That run first asks what actually happened this week. If you have nothing, it uses the facts you have used least.
+
+Each saved draft shows a gate: a fact from your list, a first line about the reader, one idea, no banned phrases, and the length. A failed draft is dropped.
 
 **Approve, edit, or reject.** Each draft is a Work item of type approval. Open Work, read the text and the lint score, and approve, edit, or reject it there. Approve only marks the draft ready. Copy the text and post it yourself. Motifvox does not post it.
 
-**Record results.** Message Motifvox with the numbers you actually have, such as "Harbor's drift post got 2 signups and 1 lead. Likes were not recorded." A missing number stays "not recorded". A real zero stays zero.
+**Record results.** Message Motifvox with the numbers you actually have, such as "The Tuesday leak post got 2 signups and 1 lead. Likes were not recorded." A missing number stays "not recorded". A real zero stays zero.
+
+**Tag a rejection.** When you turn a draft down, add one tag: generic, off-voice, untrue, wrong angle, or too long. The third time the same tag shows up, Motifvox adds one plain rule with an example.
 
 **Weekly routine.** Turn it on with `npm run motifvox -- install --apply --routine`. Turn it off with `npm run motifvox -- install --apply` (the routine stays, disabled) or `npm run motifvox -- uninstall --apply`.
 

@@ -1,6 +1,7 @@
 import { assertBrandId, MotifvoxError } from "../errors.js";
 import { createId } from "../ids.js";
 import type { ApprovalLogEntry, Draft, DraftStatus, MemoryAdapter, VoiceRulebook } from "../types.js";
+import type { RejectionTag } from "../craft/craft.js";
 import { learnFromEdit, learnFromRejection } from "../voice/learn.js";
 import { lintPosts } from "../voice/linter.js";
 
@@ -106,7 +107,7 @@ export class ApprovalQueue {
     return { draft: updated, rulebook: learned };
   }
 
-  async reject(draftId: string, reason: string): Promise<{ draft: Draft; rulebook: VoiceRulebook }> {
+  async reject(draftId: string, reason: string, tag?: RejectionTag): Promise<{ draft: Draft; rulebook: VoiceRulebook }> {
     const draft = await this.requireDraft(draftId);
     if (draft.status === "approved") {
       throw new MotifvoxError("invalid_transition", "An approved draft stays ready-to-post. Draft a replacement instead of rejecting it.");
@@ -115,7 +116,7 @@ export class ApprovalQueue {
       throw new MotifvoxError("invalid_transition", "This draft is already rejected.");
     }
     const learned = await this.saveLearned(await this.requireRulebook(draft.brandId), (current) =>
-      learnFromRejection(current, { draftId: draft.id, angle: draft.angle, reason }, this.now()),
+      learnFromRejection(current, { draftId: draft.id, angle: draft.angle, reason, ...(tag ? { tag } : {}) }, this.now()),
     );
     const readAt = draft.updatedAt;
     const updated = this.stamp(draft, {

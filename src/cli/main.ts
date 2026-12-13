@@ -289,7 +289,14 @@ async function reviewCommand(
     return;
   }
   if (action === "reject") {
-    const result = await queue.reject(requireFlag(args, "id"), requireFlag(args, "reason"));
+    const tag = flag(args, "tag");
+    const result = await queue.reject(
+      requireFlag(args, "id"),
+      requireFlag(args, "reason"),
+      tag === "generic" || tag === "off-voice" || tag === "untrue" || tag === "wrong-angle" || tag === "too-long"
+        ? tag
+        : undefined,
+    );
     emit(
       io,
       json,

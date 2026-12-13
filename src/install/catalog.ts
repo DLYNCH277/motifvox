@@ -1,3 +1,5 @@
+import { CRAFT_GUIDE } from "../craft/craft.js";
+
 /**
  * What `motifvox install` puts in a TeamShared org.
  * The agent follows these skills with TeamShared's own model.
@@ -133,6 +135,8 @@ export const SKILLS: SkillDoc[] = [
       "Then save a different body at motifvox:rulebook:<brand>:latest: {latestVersion: n, brandId}. Do not copy the rulebook.",
       "If version n already exists, including a merged or superseded row, use the next number.",
       "Tell the person the version, the audience, and that nothing was posted.",
+      "Also ask, and let them skip: one real moment the problem cost someone, the customer's exact words, three messages that sound like them, a belief peers would argue with, what this replaces, why now, and true facts one per line.",
+      CRAFT_GUIDE,
     ].join("\n\n"),
   ),
   skill(
@@ -146,6 +150,7 @@ export const SKILLS: SkillDoc[] = [
       "Save each draft as kind note at motifvox:draft:<id>, tags motifvox, brand:<brand>, draft. Status pending, readyToPost false.",
       "Also call work_create once per draft: item_type approval, tags motifvox, brand:<brand>, and the draft id, title the angle, description_md the full post text plus the lint score and the line 'Motifvox does not post this. Copy it yourself after you approve.'",
       "Do not call any external send. request_gated_approval with external_send only opens a gate. It does not post.",
+      CRAFT_GUIDE,
     ].join("\n\n"),
   ),
   skill(
@@ -156,7 +161,7 @@ export const SKILLS: SkillDoc[] = [
       "Read the Work item with work_get and its comments with work_comment_list. The draft id is a tag.",
       "Load the draft with memory_get. If the person approves, set readyToPost true and status approved, and say the text is ready to copy. Do not post it.",
       "If they edit, store the new text, learn a new rulebook version when a phrase disappeared, and leave the draft pending.",
-      "If they reject, store the reason, learn from it, and set status rejected.",
+      "If they reject, store the reason and one tag: generic, off-voice, untrue, wrong angle, or too long. The third time the same tag appears, add one plain rule with an example.",
       "Update the Work item status to match: done when approved or rejected, in_progress when edited.",
     ].join("\n\n"),
   ),
@@ -184,12 +189,20 @@ export const SKILLS: SkillDoc[] = [
   ),
 ];
 
-export const PLAYBOOK_DOCS: PlaybookDoc[] = PLAYBOOKS.map((playbook) => ({
-  name: playbook.name,
-  description: playbook.description,
-  skills: playbook.skills,
-  steps: `${NEVER_POST}\n\nFollow the skills in order. Do not post.`,
-}));
+export const PLAYBOOK_DOCS: PlaybookDoc[] = [
+  {
+    name: "motifvox-onboard-brand",
+    description: PLAYBOOKS[0].description,
+    skills: PLAYBOOKS[0].skills,
+    steps: `${NEVER_POST}\n\nAsk the short interview. Facts are one per line. Do not post.\n\n${CRAFT_GUIDE}`,
+  },
+  {
+    name: "motifvox-weekly-drafts",
+    description: PLAYBOOKS[1].description,
+    skills: PLAYBOOKS[1].skills,
+    steps: `${NEVER_POST}\n\nFirst ask the owner for one real thing that happened this week: a job, a customer comment, a price change, or a mistake. If there is no answer, use the least-used facts. One real source can become several posts. Show the gate results on each Work item. Do not post.\n\n${CRAFT_GUIDE}`,
+  },
+];
 
 export function agentSpec(options: {
   model: string;
@@ -221,6 +234,7 @@ export function draftWorkArgs(draft: {
   angle: string;
   posts: string[];
   lintScore: number;
+  gate?: { checks: { name: string; pass: boolean; note: string }[] };
 }): Record<string, unknown> {
   return {
     title: `Approve draft: ${draft.angle}`,
@@ -228,8 +242,13 @@ export function draftWorkArgs(draft: {
       draft.posts.join("\n\n"),
       "",
       `Lint score: ${draft.lintScore}.`,
+      draft.gate
+        ? `Gate:\n${draft.gate.checks.map((check) => `- ${check.pass ? "pass" : "fail"} ${check.name}: ${check.note}`).join("\n")}`
+        : "",
       "Motifvox does not post this. Copy it yourself after you approve.",
-    ].join("\n"),
+    ]
+      .filter((line) => line !== "")
+      .join("\n"),
     tags: ["motifvox", `brand:${draft.brandId}`, "draft", draft.id],
     item_type: "approval",
     work_status: "todo",

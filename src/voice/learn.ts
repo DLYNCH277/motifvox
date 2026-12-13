@@ -2,6 +2,7 @@ import { STOPWORDS, normalizeSpace, quotedPhrases, words } from "../text.js";
 import type { VoiceRulebook } from "../types.js";
 import { banTerm, uniqueTerms, upsertRule } from "./compile.js";
 import { MotifvoxError } from "../errors.js";
+import { tagRuleStatement, type RejectionTag } from "../craft/craft.js";
 
 export interface EditLearning {
   draftId: string;
@@ -58,7 +59,7 @@ export function learnFromEdit(
 /** A rejection records a don't-rule and any phrase the reviewer explicitly banned. */
 export function learnFromRejection(
   rulebook: VoiceRulebook,
-  rejection: RejectionLearning,
+  rejection: RejectionLearning & { tag?: RejectionTag },
   now = new Date(),
 ): VoiceRulebook {
   const reason = rejection.reason.trim();
@@ -78,6 +79,18 @@ export function learnFromRejection(
     }
     draft.bannedWords = uniqueTerms(draft.bannedWords);
     draft.bannedPhrases = uniqueTerms(draft.bannedPhrases);
+    if (rejection.tag) {
+      const counts = { ...(draft.rejectionCounts ?? {}) };
+      counts[rejection.tag] = (counts[rejection.tag] ?? 0) + 1;
+      draft.rejectionCounts = counts;
+      if (counts[rejection.tag] === 3) {
+        upsertRule(draft.rules, {
+          kind: "dont",
+          statement: `${tagRuleStatement(rejection.tag)} For example, "The sink was still wet at dinner" instead of "We ensure a seamless experience".`,
+          provenance,
+        });
+      }
+    }
     upsertRule(draft.rules, {
       kind: "dont",
       statement: `Do not repeat this rejected approach (${rejection.angle}): ${reason}`,
@@ -125,6 +138,18 @@ function extractBannedTerms(reason: string): string[] {
   }
   terms.push(...quotedPhrases(reason));
   return uniqueTerms(terms);
+}
+
+/** Turn off learned rules that have never matched a draft. Interview rules stay. */
+export function retireQuietRules(rulebook: VoiceRulebook): VoiceRulebook {
+  let changed = false;
+  const rules = rulebook.rules.map((rule) => {
+    if (!rule.active || rule.provenance.origin === "interview") return rule;
+    if ((rule.fireCount ?? 0) > 0) return rule;
+    changed = true;
+    return { ...rule, active: false };
+  });
+  return changed ? { ...rulebook, rules } : rulebook;
 }
 
 function nextVersion(

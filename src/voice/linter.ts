@@ -83,6 +83,7 @@ function lintOne(
     if (!rule.active || !rule.check) continue;
     const found = evaluateRule(rule, post, seen);
     if (!found) continue;
+    rule.fireCount = (rule.fireCount ?? 0) + 1;
     violations.push(
       violation(found.code, found.severity, postIndex, total, found.message, {
         excerpt: found.excerpt,
