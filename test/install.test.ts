@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { runCli } from "../src/cli/main.js";
-import { draftWorkArgs, SKILLS, TOOL_PATTERNS, assertSafeToolPatterns } from "../src/install/catalog.js";
+import { draftWorkArgs, NEVER_POST, PERSONA_MD, SKILLS, TOOL_PATTERNS, assertSafeToolPatterns } from "../src/install/catalog.js";
 import { installMotifvox, uninstallMotifvox } from "../src/install/install.js";
 import { MotifvoxError } from "../src/errors.js";
 import { interpretToolResult, type McpTransport } from "../src/memory/mcp.js";
@@ -127,7 +127,28 @@ describe("TeamShared installer", () => {
     expect(() => assertSafeToolPatterns(["github_*"])).toThrow(/Refusing/);
     expect(() => assertSafeToolPatterns(["mailbox_send"])).toThrow(/Refusing/);
     expect(TOOL_PATTERNS).toContain("message_send");
+    expect(TOOL_PATTERNS).toContain("memory_skill_feedback");
     expect(TOOL_PATTERNS.some((pattern) => pattern.includes("forget") || pattern.startsWith("github_"))).toBe(false);
+  });
+
+  it("keeps the safety rules and adds the fast path, approval items, and skill proposals", () => {
+    expect(PERSONA_MD).toContain(NEVER_POST);
+    expect(PERSONA_MD).toContain("Never use the org soul, or context_prepare additional_context, as the brand voice or as draft copy.");
+    expect(PERSONA_MD).toContain("Fast path.");
+    expect(PERSONA_MD).toContain("Fetch each thing once.");
+    expect(PERSONA_MD).toContain("At most one heads-up per run.");
+    expect(PERSONA_MD.length).toBeLessThanOrEqual(4000);
+    expect(PERSONA_MD).not.toContain("Improving skills:");
+    expect(PERSONA_MD).not.toContain("Read the rulebook once per turn, then write.");
+    const draft = SKILLS.find((skill) => skill.name === "motifvox-draft");
+    const review = SKILLS.find((skill) => skill.name === "motifvox-review");
+    expect(draft?.body).toContain(NEVER_POST);
+    expect(draft?.body).toContain('A short reply such as "1", "yes", or an acknowledgement does not need it.');
+    expect(draft?.body).toContain("Always item_type approval, never task.");
+    expect(draft?.body).toContain("Do not mention posting schedules or cadences that are not in the motifvox skills.");
+    expect(draft?.body).toContain("Do not call any external send.");
+    expect(review?.body).toContain("Never rewrite a skill directly.");
+    expect(review?.body).toContain("Do not post it.");
   });
 
   it("puts the no-post rule in every skill and opens an approval work item for a draft", () => {
