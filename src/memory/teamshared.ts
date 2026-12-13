@@ -1,0 +1,798 @@
+import { assertBrandId, assertRulebookVersion, MotifvoxError } from "../errors.js";
+import { createId } from "../ids.js";
+import { jsonRecord } from "../text.js";
+import type {
+  ApprovalLogEntry,
+  CommitInput,
+  Draft,
+  DraftStatus,
+  ListenSnapshot,
+  MemoryAdapter,
+  PostOutcome,
+  PrepareInput,
+  PreparedContext,
+  RememberInput,
+  StoredMemory,
+  VoiceRulebook,
+} from "../types.js";
+import type { McpTransport } from "./mcp.js";
+
+export interface TeamSharedOptions {
+  namespace?: string;
+  github?: string;
+  repo?: string;
+  agent?: string;
+  /** When set, approving a draft can open an external_send gate. The gate does not post. */
+  workParentId?: string;
+}
+
+interface BrandIndex {
+  brandId: string;
+  rulebookVersions: number[];
+  draftIds: string[];
+  outcomeIds: string[];
+  logIds: string[];
+  listenIds: string[];
+}
+
+/**
+ * TeamShared is the only store. Records are addressed by subject
+ * (`motifvox:draft:<id>`, `motifvox:rulebook:<brand>:v<n>`, `:latest`) and
+ * tagged `motifvox`, `brand:<id>`, and the record kind. Recall uses those
+ * filters. A brand index is a hint; listings also recall by tag so a dropped
+ * index id is still found.
+ *
+ * Writes call TeamShared before anything else. If the call fails, nothing
+ * has been stored. There is no local database.
+ *
+ * This adapter never posts. requestExternalSendApproval only opens a gate.
+ * declineReview refuses accept, because accept can run a held action.
+ */
+export class TeamSharedMemory implements MemoryAdapter {
+  private readonly indexes = new Map<string, BrandIndex>();
+  private remoteSessionId: string | undefined;
+  private ready = false;
+
+  constructor(
+    private readonly mcp: McpTransport,
+    private readonly options: TeamSharedOptions = {},
+  ) {}
+
+  async connect(): Promise<void> {
+    if (this.ready) return;
+    try {
+      if (this.mcp.connect) await this.mcp.connect();
+    } catch (error) {
+      throw new MotifvoxError(
+        "teamshared_unreachable",
+        "TeamShared can't be reached. Check TEAMSHARED_MCP_URL and TEAMSHARED_API_KEY. Nothing was written.",
+        { cause: error },
+      );
+    }
+    this.ready = true;
+  }
+
+  async prepare(input: PrepareInput): Promise<PreparedContext> {
+    await this.gate();
+    assertBrandId(input.brandId);
+    const rulebook = await this.getRulebook(input.brandId);
+    const listen = await this.getLatestListen(input.brandId);
+    const themes = listen?.themes ?? [];
+    const recentOutcomes = (await this.listOutcomes(input.brandId)).slice(0, 8);
+    const memories = await this.recall({ brandId: input.brandId, limit: 6 });
+    const lines = [
+      rulebook
+        ? `Voice v${rulebook.version}. Audience: ${rulebook.audience}. Offer: ${rulebook.offer}. Banned: ${[...rulebook.bannedWords, ...rulebook.bannedPhrases].join(", ") || "none"}.`
+        : "No voice rulebook yet.",
+      themes.length > 0
+        ? `Recent themes: ${themes.map((theme) => `${theme.kind}:${theme.label}`).join(", ")}.`
+        : "No market themes yet.",
+      recentOutcomes.length > 0
+        ? `Recent outcomes: ${recentOutcomes
+            .map(
+              (outcome) =>
+                `${outcome.angle} signups=${outcome.signups ?? "not recorded"} leads=${outcome.leads ?? "not recorded"} likes=${outcome.likes ?? "not recorded"}`,
+            )
+            .join("; ")}.`
+        : "No outcomes yet.",
+      memories.length > 0 ? `Notes:\n${memories.map((memory) => memory.content).join("\n")}` : "",
+    ].filter((line) => line.length > 0);
+    const sessionId = createId("ses");
+    const remote = await this.mcp.callTool("context_prepare", {
+      prompt: input.prompt,
+      enrich: true,
+      append_session: true,
+      ...(input.tokenBudget ? { token_budget: input.tokenBudget } : {}),
+      ...(this.options.repo ? { repo: this.options.repo } : {}),
+      ...(this.options.github ? { github: this.options.github } : {}),
+    });
+    const remoteSession = stringField(remote, ["session_id", "sessionId"]);
+    if (remoteSession) this.remoteSessionId = remoteSession;
+    const remoteContext = stringField(remote, ["additional_context", "additionalContext"]) ?? "";
+    const skills = await this.loadSkills(input.brandId);
+    const additionalContext = [remoteContext, skills.join("\n\n"), lines.join("\n")]
+      .filter((part) => part.trim().length > 0)
+      .join("\n\n")
+      .slice(0, input.tokenBudget ?? 4000);
+    return { sessionId, additionalContext, rulebook, themes, recentOutcomes };
+  }
+
+  async commit(input: CommitInput): Promise<void> {
+    await this.gate();
+    assertBrandId(input.brandId);
+    await this.mcp.callTool("context_commit", {
+      summary: input.summary,
+      close: false,
+      ...(this.remoteSessionId ? { session_id: this.remoteSessionId } : {}),
+      ...(input.facts && input.facts.length > 0 ? { facts: input.facts } : {}),
+      ...this.scope(),
+    });
+    for (const fact of input.facts ?? []) {
+      await this.remember({ brandId: input.brandId, ...fact });
+    }
+  }
+
+  async remember(input: RememberInput): Promise<void> {
+    await this.gate();
+    assertBrandId(input.brandId);
+    await this.mcp.callTool("memory_remember", {
+      content: input.content,
+      kind: input.kind ?? "note",
+      ...(input.subject ? { subject: input.subject } : {}),
+      tags: input.tags ?? ["motifvox", `brand:${input.brandId}`],
+      ...this.scope(),
+    });
+  }
+
+  async recall(input: { brandId: string; query?: string; limit?: number }): Promise<StoredMemory[]> {
+    await this.gate();
+    assertBrandId(input.brandId);
+    const hits = await this.recallHits({
+      query: input.query && input.query.trim().length > 0 ? input.query : `motifvox ${input.brandId}`,
+      filters: { tags: ["motifvox", `brand:${input.brandId}`] },
+    });
+    return hits
+      .filter((hit) => belongsToBrand(hit, input.brandId))
+      .slice(0, input.limit ?? 50)
+      .map((hit, index) => ({
+        id: hit.subject ?? `mem_${index}`,
+        brandId: input.brandId,
+        content: hit.content,
+        kind: "note" as const,
+        createdAt: hit.createdAt ?? new Date(0).toISOString(),
+        ...(hit.subject ? { subject: hit.subject } : {}),
+        tags: hit.tags,
+      }));
+  }
+
+  async saveRulebook(rulebook: VoiceRulebook): Promise<void> {
+    await this.gate();
+    assertBrandId(rulebook.brandId);
+    assertRulebookVersion(rulebook.version);
+    const subject = versionSubject(rulebook.brandId, rulebook.version);
+    const existing = asRulebook(await this.pullJson<unknown>(subject), rulebook.brandId, rulebook.version);
+    if (existing) {
+      if (JSON.stringify(existing) === JSON.stringify(rulebook)) return;
+      throw new MotifvoxError(
+        "version_conflict",
+        `Rulebook ${rulebook.brandId} version ${rulebook.version} already exists.`,
+      );
+    }
+    const title = `Motifvox voice rulebook ${rulebook.brandId} v${rulebook.version}`;
+    await this.rememberRecord(rulebook.brandId, subject, title, rulebook, "preference");
+    const highest = await this.highestRulebook(rulebook.brandId, rulebook);
+    if (!highest) {
+      throw new MotifvoxError(
+        "teamshared_write",
+        "TeamShared did not return the rulebook version that was just saved.",
+      );
+    }
+    await this.rememberRecord(
+      rulebook.brandId,
+      latestSubject(rulebook.brandId),
+      `Motifvox voice rulebook ${rulebook.brandId} v${highest.version}`,
+      highest,
+      "preference",
+    );
+    await this.updateIndex(rulebook.brandId, (index) => {
+      if (!index.rulebookVersions.includes(rulebook.version)) index.rulebookVersions.push(rulebook.version);
+    });
+  }
+
+  async getRulebook(brandId: string, version?: number): Promise<VoiceRulebook | null> {
+    await this.gate();
+    assertBrandId(brandId);
+    if (version !== undefined) {
+      assertRulebookVersion(version);
+      return this.loadRulebookVersion(brandId, version);
+    }
+    return this.highestRulebook(brandId);
+  }
+
+  async listRulebooks(brandId: string): Promise<VoiceRulebook[]> {
+    await this.gate();
+    assertBrandId(brandId);
+    const versions = new Set<number>();
+    const index = await this.readIndex(brandId, true);
+    for (const version of index.rulebookVersions) versions.add(version);
+    for (const value of await this.pullTagged(brandId, "rulebook")) {
+      const found = asRulebook(value, brandId);
+      if (found) versions.add(found.version);
+    }
+    const books: VoiceRulebook[] = [];
+    for (const version of [...versions].sort((a, b) => a - b)) {
+      if (!Number.isSafeInteger(version) || version < 1) continue;
+      const rulebook = await this.getRulebook(brandId, version);
+      if (rulebook) books.push(rulebook);
+    }
+    return books;
+  }
+
+  async saveDraft(draft: Draft, options?: { ifUpdatedAt?: string }): Promise<void> {
+    await this.gate();
+    assertBrandId(draft.brandId);
+    const current = await this.getDraft(draft.id);
+    if (options?.ifUpdatedAt && (!current || current.updatedAt !== options.ifUpdatedAt)) {
+      throw new MotifvoxError("draft_conflict", `Draft ${draft.id} changed since it was read.`);
+    }
+    await this.rememberRecord(
+      draft.brandId,
+      `motifvox:draft:${draft.id}`,
+      `Motifvox draft ${draft.id} (${draft.status}, not posted)`,
+      draft,
+    );
+    await this.updateIndex(draft.brandId, (index) => {
+      if (!index.draftIds.includes(draft.id)) index.draftIds.push(draft.id);
+    });
+  }
+
+  async getDraft(id: string): Promise<Draft | null> {
+    await this.gate();
+    const draft = asDraft(await this.pullJson<unknown>(`motifvox:draft:${id}`));
+    return draft && draft.id === id ? draft : null;
+  }
+
+  async listDrafts(brandId: string, status?: DraftStatus): Promise<Draft[]> {
+    await this.gate();
+    assertBrandId(brandId);
+    const ids = new Set<string>();
+    const index = await this.readIndex(brandId, true);
+    for (const id of index.draftIds) if (typeof id === "string" && id) ids.add(id);
+    for (const value of await this.pullTagged(brandId, "draft")) {
+      const draft = asDraft(value, brandId);
+      if (draft) ids.add(draft.id);
+    }
+    const drafts: Draft[] = [];
+    for (const id of ids) {
+      const draft = await this.getDraft(id);
+      if (draft && draft.brandId === brandId && (!status || draft.status === status)) drafts.push(draft);
+    }
+    return drafts.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  async saveListen(snapshot: ListenSnapshot): Promise<void> {
+    await this.gate();
+    assertBrandId(snapshot.brandId);
+    await this.rememberRecord(
+      snapshot.brandId,
+      `motifvox:listen:${snapshot.id}`,
+      `Motifvox listen ${snapshot.id}`,
+      snapshot,
+    );
+    await this.updateIndex(snapshot.brandId, (index) => {
+      if (!index.listenIds.includes(snapshot.id)) index.listenIds.push(snapshot.id);
+    });
+  }
+
+  async getLatestListen(brandId: string): Promise<ListenSnapshot | null> {
+    await this.gate();
+    assertBrandId(brandId);
+    const ids = new Set<string>();
+    const index = await this.readIndex(brandId, true);
+    for (const id of index.listenIds) if (typeof id === "string" && id) ids.add(id);
+    for (const value of await this.pullTagged(brandId, "listen")) {
+      const snapshot = asListen(value, brandId);
+      if (snapshot) ids.add(snapshot.id);
+    }
+    let latest: ListenSnapshot | null = null;
+    for (const id of ids) {
+      const snapshot = asListen(await this.pullJson<unknown>(`motifvox:listen:${id}`), brandId);
+      if (!snapshot || snapshot.id !== id) continue;
+      if (!latest || snapshot.capturedAt > latest.capturedAt) latest = snapshot;
+    }
+    return latest;
+  }
+
+  async appendLog(entry: ApprovalLogEntry): Promise<void> {
+    await this.gate();
+    assertBrandId(entry.brandId);
+    await this.rememberRecord(entry.brandId, `motifvox:log:${entry.id}`, `Motifvox review ${entry.action}`, entry);
+    await this.updateIndex(entry.brandId, (index) => {
+      if (!index.logIds.includes(entry.id)) index.logIds.push(entry.id);
+    });
+  }
+
+  async listLog(brandId: string): Promise<ApprovalLogEntry[]> {
+    await this.gate();
+    assertBrandId(brandId);
+    const ids = new Set<string>();
+    const index = await this.readIndex(brandId, true);
+    for (const id of index.logIds) if (typeof id === "string" && id) ids.add(id);
+    for (const value of await this.pullTagged(brandId, "log")) {
+      const entry = asLog(value, brandId);
+      if (entry) ids.add(entry.id);
+    }
+    const entries: ApprovalLogEntry[] = [];
+    for (const id of ids) {
+      const entry = asLog(await this.pullJson<unknown>(`motifvox:log:${id}`), brandId);
+      if (entry && entry.id === id) entries.push(entry);
+    }
+    return entries.sort((a, b) => a.at.localeCompare(b.at));
+  }
+
+  async saveOutcome(outcome: PostOutcome): Promise<void> {
+    await this.gate();
+    assertBrandId(outcome.brandId);
+    await this.rememberRecord(
+      outcome.brandId,
+      `motifvox:outcome:${outcome.id}`,
+      `Motifvox outcome for ${outcome.angle}`,
+      outcome,
+    );
+    await this.updateIndex(outcome.brandId, (index) => {
+      if (!index.outcomeIds.includes(outcome.id)) index.outcomeIds.push(outcome.id);
+    });
+  }
+
+  async listOutcomes(brandId: string): Promise<PostOutcome[]> {
+    await this.gate();
+    assertBrandId(brandId);
+    const ids = new Set<string>();
+    const index = await this.readIndex(brandId, true);
+    for (const id of index.outcomeIds) if (typeof id === "string" && id) ids.add(id);
+    for (const value of await this.pullTagged(brandId, "outcome")) {
+      const outcome = asOutcome(value, brandId);
+      if (outcome) ids.add(outcome.id);
+    }
+    const outcomes: PostOutcome[] = [];
+    for (const id of ids) {
+      const outcome = asOutcome(await this.pullJson<unknown>(`motifvox:outcome:${id}`), brandId);
+      if (outcome && outcome.id === id) outcomes.push(outcome);
+    }
+    return outcomes.sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
+  }
+
+  close(): void {
+    this.ready = false;
+  }
+
+  /** Opens a human gate. Does not send, publish, or post. */
+  async requestExternalSendApproval(draft: Draft): Promise<{ requested: boolean; reason?: string }> {
+    await this.gate();
+    if (!this.options.workParentId) {
+      return {
+        requested: false,
+        reason: "MOTIFVOX_WORK_PARENT_ID is unset, so no TeamShared gate was opened.",
+      };
+    }
+    await this.mcp.callTool("request_gated_approval", {
+      parent_id: this.options.workParentId,
+      gate: "external_send",
+      title: `Ready to post: ${draft.angle}`,
+      description_md: [
+        "Motifvox marked this draft ready-to-post.",
+        "Phase 1 does not post it. A person posts by hand if they still want to.",
+        "",
+        draft.posts.map((post, index) => `${index + 1}. ${post}`).join("\n\n"),
+      ].join("\n"),
+      ...this.agentOnly(),
+    });
+    return { requested: true };
+  }
+
+  /**
+   * Reject or skip a TeamShared review. Accept is refused before the tool
+   * call, because accepting a gated action can run that action.
+   */
+  async declineReview(reviewId: string, decision: string, note?: string): Promise<unknown> {
+    await this.gate();
+    if (decision !== "reject" && decision !== "skip") {
+      throw new MotifvoxError(
+        "no_auto_publish",
+        "Phase 1 does not accept TeamShared reviews, because accept can run a held action.",
+      );
+    }
+    return this.mcp.callTool("review_decide", {
+      review_id: reviewId,
+      decision,
+      ...(note ? { note } : {}),
+    });
+  }
+
+  async registerAgent(input?: { slug?: string; displayName?: string; personaMd?: string }): Promise<unknown> {
+    await this.gate();
+    return this.mcp.callTool("agent_create", {
+      slug: input?.slug ?? "motifvox",
+      display_name: input?.displayName ?? "Motifvox",
+      kind: "specialist",
+      persona_md:
+        input?.personaMd ??
+        "Voice-first marketing assistant. Keep the voice rulebook, draft posts, and never publish. A human marks drafts ready-to-post.",
+      tool_patterns: ["memory_*", "context_*", "review_list"],
+      ...this.agentOnly(),
+    });
+  }
+
+  async getSkill(name: string): Promise<unknown> {
+    await this.gate();
+    return this.mcp.callTool("memory_skill_get", { name });
+  }
+
+  private async gate(): Promise<void> {
+    await this.connect();
+  }
+
+  private async loadSkills(brandId: string): Promise<string[]> {
+    const names = [`motifvox-voice-${brandId}`, "motifvox-voice"];
+    const texts: string[] = [];
+    for (const name of names) {
+      try {
+        const skill = await this.mcp.callTool("memory_skill_get", { name });
+        const text = skillText(skill);
+        if (text) texts.push(text);
+      } catch (error) {
+        if (!isMissingSkill(error)) throw error;
+      }
+    }
+    return texts;
+  }
+
+  private async rememberRecord(
+    brandId: string,
+    subject: string,
+    title: string,
+    value: unknown,
+    kind: RememberInput["kind"] = "note",
+  ): Promise<void> {
+    await this.remember({
+      brandId,
+      kind,
+      subject,
+      tags: ["motifvox", `brand:${brandId}`, subject.split(":")[1] ?? "record"],
+      content: `${title}\n${JSON.stringify(value)}`,
+    });
+  }
+
+  private async readIndex(brandId: string, refresh = false): Promise<BrandIndex> {
+    if (!refresh) {
+      const cached = this.indexes.get(brandId);
+      if (cached) return cached;
+    }
+    const pulled = await this.pullJson<BrandIndex>(`motifvox:index:${brandId}`);
+    const index = unionIndex(emptyIndex(brandId), this.indexes.get(brandId), pulled);
+    this.indexes.set(brandId, index);
+    return index;
+  }
+
+  private async updateIndex(brandId: string, mutate: (index: BrandIndex) => void): Promise<void> {
+    const current = await this.readIndex(brandId, true);
+    mutate(current);
+    const again = await this.pullJson<BrandIndex>(`motifvox:index:${brandId}`);
+    const merged = unionIndex(current, again);
+    this.indexes.set(brandId, merged);
+    await this.rememberRecord(brandId, `motifvox:index:${brandId}`, `Motifvox index for ${brandId}`, merged);
+  }
+
+  /** Highest version that is actually stored, not whatever `:latest` happens to say. */
+  private async highestRulebook(brandId: string, also?: VoiceRulebook): Promise<VoiceRulebook | null> {
+    const versions = new Set(await this.rulebookVersions(brandId));
+    if (also) versions.add(also.version);
+    let best: VoiceRulebook | null = also ?? null;
+    for (const version of versions) {
+      const stored = await this.loadRulebookVersion(brandId, version);
+      if (stored && (!best || stored.version > best.version)) best = stored;
+    }
+    return best;
+  }
+
+  private async rulebookVersions(brandId: string): Promise<number[]> {
+    const versions = new Set<number>();
+    const index = await this.readIndex(brandId, true);
+    for (const version of index.rulebookVersions) versions.add(version);
+    for (const value of await this.pullTagged(brandId, "rulebook")) {
+      const found = asRulebook(value, brandId);
+      if (found) versions.add(found.version);
+    }
+    return [...versions].filter((version) => Number.isSafeInteger(version) && version >= 1);
+  }
+
+  private async loadRulebookVersion(brandId: string, version: number): Promise<VoiceRulebook | null> {
+    const hit = pickBest(await this.pullSubject(versionSubject(brandId, version)));
+    if (!hit) return null;
+    return asRulebook(parseStoredJson<unknown>(hit.content), brandId, version);
+  }
+
+  private async pullTagged(brandId: string, kind: string): Promise<unknown[]> {
+    const hits = await this.recallHits({
+      query: `motifvox ${kind} ${brandId}`,
+      filters: { tags: ["motifvox", `brand:${brandId}`, kind] },
+    });
+    const values: unknown[] = [];
+    for (const hit of hits) {
+      if (!belongsToBrand(hit, brandId)) continue;
+      if (hit.subject && !hit.subject.startsWith(`motifvox:${kind}:`)) continue;
+      const parsed = parseStoredJson<unknown>(hit.content);
+      if (parsed) values.push(parsed);
+    }
+    return values;
+  }
+
+  private async pullJson<T>(subject: string): Promise<T | null> {
+    const hit = pickBest(await this.pullSubject(subject));
+    if (!hit) return null;
+    return parseStoredJson<T>(hit.content);
+  }
+
+  private async pullSubject(subject: string): Promise<RecallHit[]> {
+    const hits = await this.recallHits({
+      query: subject,
+      filters: { subject },
+    });
+    return hits.filter((hit) => hit.subject === subject);
+  }
+
+  /**
+   * Asks for up to 50, then follows offset. A page shorter than 20 is the end.
+   * A repeated page also stops the loop, which is what happens if the server ignores offset.
+   */
+  private async recallHits(args: { query: string; filters: Record<string, unknown> }): Promise<RecallHit[]> {
+    const seen = new Set<string>();
+    const all: RecallHit[] = [];
+    let offset = 0;
+    for (let page = 0; page < 20; page += 1) {
+      const result = await this.mcp.callTool("memory_recall", {
+        query: args.query,
+        k: 50,
+        offset,
+        detail: "full",
+        filters: args.filters,
+        ...(this.options.repo ? { repo: this.options.repo } : {}),
+        ...(this.options.github ? { github: this.options.github } : {}),
+      });
+      const hits = extractRecords(result).filter((hit) => !relaxedAndUnscoped(result, hit));
+      let added = 0;
+      for (const hit of hits) {
+        const key = `${hit.subject ?? ""}\n${hit.createdAt ?? ""}\n${hit.content}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        all.push(hit);
+        added += 1;
+      }
+      if (added === 0 || hits.length < 20) break;
+      offset += hits.length;
+    }
+    return all;
+  }
+
+  private scope(): Record<string, string> {
+    return {
+      ...(this.options.namespace ? { namespace: this.options.namespace } : {}),
+      ...(this.options.github ? { github: this.options.github } : {}),
+      ...(this.options.repo ? { repo: this.options.repo } : {}),
+      ...(this.options.agent ? { agent: this.options.agent } : {}),
+    };
+  }
+
+  private agentOnly(): Record<string, string> {
+    return this.options.agent ? { agent: this.options.agent } : {};
+  }
+}
+
+export function isTeamSharedMemory(memory: MemoryAdapter): memory is TeamSharedMemory {
+  return memory instanceof TeamSharedMemory;
+}
+
+function versionSubject(brandId: string, version: number): string {
+  return `motifvox:rulebook:${brandId}:v${version}`;
+}
+
+function latestSubject(brandId: string): string {
+  return `motifvox:rulebook:${brandId}:latest`;
+}
+
+function unionIndex(...parts: (BrandIndex | null | undefined)[]): BrandIndex {
+  const brandId = parts.find((part) => part?.brandId)?.brandId ?? "";
+  const versions = new Set<number>();
+  const draftIds = new Set<string>();
+  const outcomeIds = new Set<string>();
+  const logIds = new Set<string>();
+  const listenIds = new Set<string>();
+  for (const part of parts) {
+    if (!part) continue;
+    for (const version of part.rulebookVersions ?? []) {
+      if (Number.isSafeInteger(version) && version >= 1) versions.add(version);
+    }
+    for (const id of part.draftIds ?? []) if (typeof id === "string" && id) draftIds.add(id);
+    for (const id of part.outcomeIds ?? []) if (typeof id === "string" && id) outcomeIds.add(id);
+    for (const id of part.logIds ?? []) if (typeof id === "string" && id) logIds.add(id);
+    for (const id of part.listenIds ?? []) if (typeof id === "string" && id) listenIds.add(id);
+  }
+  return {
+    brandId,
+    rulebookVersions: [...versions].sort((a, b) => a - b),
+    draftIds: [...draftIds],
+    outcomeIds: [...outcomeIds],
+    logIds: [...logIds],
+    listenIds: [...listenIds],
+  };
+}
+
+function emptyIndex(brandId: string): BrandIndex {
+  return { brandId, rulebookVersions: [], draftIds: [], outcomeIds: [], logIds: [], listenIds: [] };
+}
+
+function asRulebook(value: unknown, brandId: string, version?: number): VoiceRulebook | null {
+  if (!value || typeof value !== "object") return null;
+  const rulebook = value as VoiceRulebook;
+  if (rulebook.brandId !== brandId || typeof rulebook.audience !== "string" || !Array.isArray(rulebook.rules)) {
+    return null;
+  }
+  if (!Number.isSafeInteger(rulebook.version) || rulebook.version < 1) return null;
+  if (version !== undefined && rulebook.version !== version) return null;
+  return rulebook;
+}
+
+function asDraft(value: unknown, brandId?: string): Draft | null {
+  if (!value || typeof value !== "object") return null;
+  const draft = value as Draft;
+  if (typeof draft.id !== "string" || !Array.isArray(draft.posts) || typeof draft.updatedAt !== "string") return null;
+  if (typeof draft.brandId !== "string") return null;
+  if (brandId !== undefined && draft.brandId !== brandId) return null;
+  return draft;
+}
+
+function asListen(value: unknown, brandId: string): ListenSnapshot | null {
+  if (!value || typeof value !== "object") return null;
+  const snapshot = value as ListenSnapshot;
+  if (snapshot.brandId !== brandId || typeof snapshot.id !== "string" || typeof snapshot.capturedAt !== "string") {
+    return null;
+  }
+  if (!Array.isArray(snapshot.themes)) return null;
+  return snapshot;
+}
+
+function asLog(value: unknown, brandId: string): ApprovalLogEntry | null {
+  if (!value || typeof value !== "object") return null;
+  const entry = value as ApprovalLogEntry;
+  if (entry.brandId !== brandId || typeof entry.id !== "string" || typeof entry.at !== "string") return null;
+  return entry;
+}
+
+function asOutcome(value: unknown, brandId: string): PostOutcome | null {
+  if (!value || typeof value !== "object") return null;
+  const outcome = value as PostOutcome;
+  if (outcome.brandId !== brandId || typeof outcome.id !== "string" || typeof outcome.recordedAt !== "string") {
+    return null;
+  }
+  return outcome;
+}
+
+function stringField(value: unknown, keys: string[]): string | undefined {
+  const record = jsonRecord(value);
+  if (!record) return undefined;
+  for (const key of keys) {
+    const found = record[key];
+    if (typeof found === "string" && found.length > 0) return found;
+  }
+  return undefined;
+}
+
+function skillText(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  const record = jsonRecord(value);
+  if (!record) return undefined;
+  for (const key of ["body", "content", "instructions", "markdown", "text", "skill_md"]) {
+    if (typeof record[key] === "string") return record[key];
+  }
+  if (record.skill) return skillText(record.skill);
+  return undefined;
+}
+
+function isMissingSkill(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /not found|unknown skill|no such skill|404/i.test(message);
+}
+
+interface RecallHit {
+  subject?: string;
+  content: string;
+  tags: string[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+const STATUS_RANK: Record<string, number> = { approved: 3, pending: 2, rejected: 1 };
+
+function extractRecords(result: unknown): RecallHit[] {
+  const record = jsonRecord(result);
+  if (!record) return [];
+  const records = record.records ?? record.results ?? record.hits;
+  const rows = Array.isArray(records) ? records : record.content ? [record] : [];
+  return rows.flatMap((item) => {
+    const row = jsonRecord(item);
+    if (!row || typeof row.content !== "string") return [];
+    const tags = Array.isArray(row.tags) ? row.tags.filter((tag): tag is string => typeof tag === "string") : [];
+    return [
+      {
+        ...(typeof row.subject === "string" ? { subject: row.subject } : {}),
+        content: row.content,
+        tags,
+        ...(typeof row.created_at === "string" ? { createdAt: row.created_at } : {}),
+        ...(typeof row.updated_at === "string" ? { updatedAt: row.updated_at } : {}),
+      },
+    ];
+  });
+}
+
+function belongsToBrand(hit: RecallHit, brandId: string): boolean {
+  const brands = hit.tags.filter((tag) => tag.startsWith("brand:")).map((tag) => tag.slice("brand:".length));
+  if (brands.some((brand) => brand !== brandId)) return false;
+  const encoded = encodedBrand(hit.subject);
+  if (encoded && encoded !== brandId) return false;
+  return brands.includes(brandId) || encoded === brandId;
+}
+
+function encodedBrand(subject: string | undefined): string | undefined {
+  if (!subject?.startsWith("motifvox:")) return undefined;
+  const [, kind, third] = subject.split(":");
+  if (kind === "rulebook" || kind === "index" || kind === "note") return third;
+  return undefined;
+}
+
+function relaxedAndUnscoped(result: unknown, hit: RecallHit): boolean {
+  const record = jsonRecord(result);
+  if (record?.filter_relaxed !== true) return false;
+  return hit.tags.every((tag) => !tag.startsWith("brand:")) && !encodedBrand(hit.subject);
+}
+
+function pickBest(hits: RecallHit[]): RecallHit | undefined {
+  return hits.reduce<RecallHit | undefined>((best, hit) => {
+    if (!best) return hit;
+    const left = rankHit(hit);
+    const right = rankHit(best);
+    if (left.richness !== right.richness) return left.richness > right.richness ? hit : best;
+    if (left.time !== right.time) return left.time > right.time ? hit : best;
+    return left.status > right.status ? hit : best;
+  }, undefined);
+}
+
+function rankHit(hit: RecallHit): { time: string; status: number; richness: number } {
+  const parsed = parseStoredJson<Record<string, unknown>>(hit.content);
+  const time =
+    textOf(parsed?.updatedAt) ||
+    textOf(parsed?.recordedAt) ||
+    textOf(parsed?.capturedAt) ||
+    textOf(parsed?.at) ||
+    hit.updatedAt ||
+    hit.createdAt ||
+    "";
+  const status = STATUS_RANK[textOf(parsed?.status) ?? ""] ?? 0;
+  const richness = Array.isArray(parsed?.draftIds) ? parsed.draftIds.length : 0;
+  const versions = Array.isArray(parsed?.rulebookVersions) ? parsed.rulebookVersions.length : 0;
+  return { time, status, richness: richness + versions };
+}
+
+function textOf(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function parseStoredJson<T>(content: string): T | null {
+  const start = content.indexOf("{");
+  const end = content.lastIndexOf("}");
+  if (start < 0 || end < start) return null;
+  try {
+    return JSON.parse(content.slice(start, end + 1)) as T;
+  } catch (error) {
+    throw new MotifvoxError("corrupt_record", "TeamShared returned a record that was not JSON.", { cause: error });
+  }
+}

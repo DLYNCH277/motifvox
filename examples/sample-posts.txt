@@ -1,0 +1,3 @@
+# One post per line. Lines starting with # are ignored.
+The draft sounded like us on Monday and like a brochure on Thursday. The rulebook is how we stop that.
+We kept the last edit. The next draft started from that rule, not from a blank prompt.

@@ -1,1 +1,182 @@
-# motifvox
+# Motifvox
+
+Motifvox is a voice-first marketing assistant. It keeps a falsifiable voice rulebook, remembers what was drafted and what a person changed, and drafts X posts for review. Phase 1 never posts. Approve means **ready-to-post**. A person posts by hand.
+
+TeamShared is the required memory system. Motifvox is the product. There is no local-only mode.
+
+The core is a TypeScript library. A later web app (Next.js on Vercel) and a public MCP connector can import it. They should not grow a second copy of the voice, queue, or memory code.
+
+## What Phase 1 does
+
+1. **Onboard.** A website URL, sample posts, and an optional X handle, then a 10-question interview. The result is a versioned rulebook: do and don't rules, banned words and phrases, an on-voice / off-voice pair, plus audience and offer notes.
+2. **Learn from edits.** An edit or a rejection writes a new rulebook version and records which draft it came from.
+3. **Remember.** TeamShared is the only store for the rulebook, drafts, reviews, listens, and results. `context_prepare` runs before a generation turn. `context_commit` and `memory_remember` run after. If TeamShared is not configured or cannot be reached, every command except `doctor` stops before it writes anything.
+4. **Listen on X.** Read-only recent search and user timelines. Posts are clustered into themes and pain points and saved to memory. Reddit is out of scope.
+5. **Draft.** Single posts and short threads for one angle, checked by a linter that flags banned words, off-voice patterns, and length, and scores the draft.
+6. **Review.** Approve, edit, or reject. There is no auto-publish path.
+7. **Results.** Record signups, leads, and likes against the draft's angle. Signups and leads sort ahead of likes. Phase 1 stores them and shows them back at draft time. It does not yet rewrite the voice from outcomes.
+
+## Library layout
+
+```
+src/voice        interview, rulebook, linter, learning
+src/memory       MemoryAdapter and the TeamShared MCP client
+src/listen       X API v2 reads and clustering
+src/draft        LlmProvider and OpenAI-compatible client
+src/approval     human queue
+src/results      outcome stub
+src/cli          onboard, listen, draft, review, results
+```
+
+```mermaid
+flowchart LR
+  CLI[CLI] --> Core[Motifvox core]
+  Web[Future web app] --> Core
+  Connector[Future MCP connector] --> Core
+  Core --> TS[TeamShared MCP]
+  Core --> X[X API v2 reads]
+  Core --> LLM[OpenAI-compatible LLM]
+```
+
+Import the public surface from the package root:
+
+```ts
+import {
+  createMemory,
+  loadConfig,
+  onboard,
+  listenToMarket,
+  generateDrafts,
+  ApprovalQueue,
+  recordOutcome,
+  lintPosts,
+} from "motifvox";
+```
+
+`ApprovalQueue` has `list`, `approve`, `edit`, and `reject`. It does not have a publish method. The future connector should expose those review actions and should not add a tool that posts.
+
+## Setup
+
+Node 22 or newer. Fill in `TEAMSHARED_MCP_URL` and `TEAMSHARED_API_KEY` before any command other than `doctor`.
+
+```bash
+npm install
+cp .env.example .env
+npm test
+npm run motifvox -- doctor
+```
+
+With TeamShared configured:
+
+```bash
+npm run motifvox -- onboard \
+  --brand harbor \
+  --answers examples/onboarding-answers.json \
+  --samples examples/sample-posts.txt
+```
+
+Then:
+
+```bash
+npm run motifvox -- listen --brand harbor --keywords "voice, memory" --accounts "somehandle"
+npm run motifvox -- draft --brand harbor --angle "why posts drift between sessions"
+npm run motifvox -- review list --brand harbor
+npm run motifvox -- review edit --id dft_... --text "Replacement copy."
+npm run motifvox -- review approve --id dft_...
+npm run motifvox -- results record --draft dft_... --signups 2 --leads 1 --likes 4
+npm run motifvox -- results list --brand harbor
+```
+
+`--json` prints the underlying record. Interactive onboard (no `--answers`) asks the ten questions in a terminal.
+
+A later onboard stores the next rulebook version in TeamShared. It does not replace version 1. Page text from a website is kept as untrusted notes, not as a voice rule. The fetch checks the host, then connects to those addresses and refuses the socket if it lands somewhere else. Redirects are checked one hop at a time. Loopback, private, link-local, and carrier-grade NAT addresses are refused.
+
+## Environment
+
+Copy `.env.example`. Blank values are ignored. Do not commit `.env`.
+
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `MOTIFVOX_BRAND_ID` | no | Default for `--brand` |
+| `LLM_API_KEY` | for `draft` | OpenAI-compatible bearer token |
+| `LLM_BASE_URL` | no | Default `https://api.openai.com/v1` |
+| `LLM_MODEL` | no | Default `gpt-4o-mini` |
+| `X_BEARER_TOKEN` | for `listen` | X API v2 app-only bearer. Reads only |
+| `TEAMSHARED_MCP_URL` | yes, except `doctor` | Streamable HTTP endpoint |
+| `TEAMSHARED_API_KEY` | yes, except `doctor` | Bearer token. Sent only as `Authorization` |
+| `MOTIFVOX_NAMESPACE` | no | TeamShared container, for example `project:motifvox` |
+| `MOTIFVOX_GITHUB` | no | `owner/repo` tag on memories |
+| `MOTIFVOX_REPO` | no | Workspace slug tag |
+| `MOTIFVOX_AGENT` | no | Agent label. Default `motifvox` |
+| `MOTIFVOX_WORK_PARENT_ID` | no | When set, approve also opens a TeamShared `external_send` gate. The gate does not post |
+
+`motifvox doctor` prints `set` or `missing` and does not echo secret values.
+
+### TeamShared tools this build calls
+
+| When | Tool |
+| --- | --- |
+| Before drafting or another turn | `context_prepare`, then `memory_skill_get` for `motifvox-voice-<brand>` and `motifvox-voice` |
+| After a turn | `context_commit` |
+| When a rulebook, draft, listen snapshot, review, or result is saved | `memory_remember` |
+| When a record is read back | `memory_recall` by exact subject, or by tags for a list |
+| `motifvox agent register` | `agent_create` |
+| Approve, only if `MOTIFVOX_WORK_PARENT_ID` is set | `request_gated_approval` with gate `external_send` |
+| `motifvox review external --decision reject\|skip` | `review_decide` |
+
+Accepting a TeamShared review is not implemented. Accept can run a held tool call, and Phase 1 does not run external actions.
+
+TeamShared is the source of truth. Motifvox does not keep a SQLite database. Each record is a TeamShared memory with a stable subject and tags (`motifvox`, `brand:<id>`, and the kind). The same subject can exist more than once. A read keeps the newest `updatedAt`, and for a draft it prefers approved over pending when the timestamps match. A recall hit is kept only when its subject and brand tag are the brand that was asked for.
+
+Rulebook versions are separate subjects. `:latest` is written from the highest version that is actually stored, so a failed follow-up write cannot hide a newer version behind an older pointer. Listings ask memory_recall for up to 50 rows and follow `offset` until a short page. They also read every id on the fullest brand index. The MCP client only calls the tools in the table above, and it refuses a tool whose name would send or post. X, the model, and TeamShared calls time out. Scraped page text and X excerpts go in a delimited untrusted block of the user message. A missing signup, lead, or like stays "not recorded" in the angle totals. An X body with no `data` array is an error, not zero posts.
+
+`doctor` is the only command that runs without TeamShared. It reports whether the URL and key are set, and whether a configured server can be reached, and it does not print those secrets. Every other command stops with a clear error, before any write, if either value is missing or TeamShared cannot be reached.
+
+Tests talk to a mock TeamShared, not live keys (`npm test`). With real keys, the same CLI commands above store the brand in TeamShared.
+
+## Voice rulebook
+
+Rules are statements a person can mark true or false on a draft ("Do not use the word unlock."). The linter evaluates a rule when it has a machine check: banned term, regex, emoji, hashtag, link, or length. Other rules are still stored and are put in the draft prompt. They are not silently dropped.
+
+An edit extracts short phrases that disappeared from the draft and bans them, and adds a do-rule pointing at the replacement. A rejection stores the reason and any phrase the reviewer quoted or named with "don't say".
+
+The linter starts at 100 and subtracts for each hit. `passed` means there were no error-level hits. A failing lint does not block the queue. The person still decides.
+
+## X listening
+
+`XApiV2Client` only sends `GET`:
+
+- `/2/tweets/search/recent`
+- `/2/users/by/username/:username`
+- `/2/users/:id/tweets`
+
+One page per source. Keywords are OR-ed and retweets are excluded. Clustering is lexical (shared terms, plus a small pain lexicon). It is not an embedding model.
+
+## How the next phases reuse this
+
+**Web app.** Call `loadConfig`, `createMemory`, `onboard`, `generateDrafts`, and `ApprovalQueue` from server actions or route handlers. Keep the queue on the server. Do not add a client-side publish button that talks to X. The rulebook comes back from TeamShared.
+
+**MCP connector.** Wrap the same functions as tools: onboard, listen, draft, review, results. Do not register a post tool. If a host wants a human gate, keep using `request_gated_approval` and leave the actual send outside Motifvox until a later phase designs it.
+
+**Learning from results.** `summarizeOutcomes` already sorts angles by signups, then leads, then likes. A later phase can turn that summary into rulebook changes. Phase 1 only feeds the summary back into the draft prompt.
+
+## Development
+
+```bash
+npm run lint
+npm test
+npm run build
+```
+
+Lint is `tsc --noEmit` plus ESLint. Tests are Vitest. CI runs lint, test, and build on Node 22.
+
+The end-to-end test onboards, listens with a fake X client, drafts with a scripted model, edits, approves, rejects, and records results against a mock TeamShared. No test calls a live LLM, the live X API, or a live TeamShared server.
+
+## Phase 1 boundaries
+
+- No posting, liking, following, or deleting on X.
+- No package publish. The package is `"private": true`.
+- No web UI and no hosted MCP server yet.
+- Website fetch strips tags from one page. It is not a crawler.
+- Outcome numbers do not yet change the rules by themselves.
+- X reads are a single page, with no backfill.
