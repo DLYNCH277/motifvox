@@ -10,6 +10,15 @@ import type {
   VoiceRulebook,
 } from "../types.js";
 import { lintPosts } from "../voice/linter.js";
+import {
+  gatePost,
+  openingWords,
+  parsePostLog,
+  pickSlots,
+  renderPostLog,
+  type DraftSlot,
+  type PostLogEntry,
+} from "../craft/craft.js";
 
 const MAX_DRAFTS = 6;
 
@@ -38,37 +47,93 @@ export async function generateDrafts(options: {
     );
   }
 
-  const raw = await options.llm.complete({
-    temperature: 0.7,
-    messages: buildDraftMessages(prepared.rulebook, prepared, angle, count, options.threads === true),
+  const remembered = await options.memory.recall({
+    brandId: options.brandId,
+    query: `postlog ${options.brandId}`,
+    limit: 2,
   });
-  const specs = parseDraftResponse(raw).slice(0, count);
+  const history = parsePostLog(remembered.map((note) => note.content).join("\n"));
+  const batch = Math.min(count, 3);
+  const slots = pickSlots(batch, history, prepared.rulebook.facts ?? []);
+  const raw = await options.llm.complete({
+    temperature: 0.8,
+    messages: buildDraftMessages(prepared.rulebook, prepared, angle, batch, options.threads === true, slots),
+  });
+  const specs = parseDraftResponse(raw).slice(0, batch);
   if (specs.length === 0) {
     throw new MotifvoxError("llm_error", "The model returned no usable drafts.");
   }
 
   const now = (options.now ?? (() => new Date()))().toISOString();
-  const drafts: Draft[] = specs.map((spec) => {
+  const gated = specs.map((spec, index) => {
+    const slot = slots[index] ?? slots[0];
     const posts = spec.posts.map((post) => post.trim()).filter(Boolean);
-    const kind = posts.length > 1 ? "thread" : "post";
+    const gate = gatePost(posts[0] ?? "", prepared.rulebook as VoiceRulebook);
+    return { spec: { ...spec, posts }, slot, gate };
+  });
+  const chosen = gated.filter((item) => item.gate.passed);
+  if (chosen.length === 0) {
+    const why = gated
+      .flatMap((item) => item.gate.checks.filter((check) => !check.pass).map((check) => check.note))
+      .join(" ");
+    throw new MotifvoxError("llm_error", `Every draft failed the craft check. ${why}`.trim());
+  }
+  const drafts: Draft[] = chosen.map((item) => {
+    const posts = item.spec.posts;
+    const kind = !options.threads || posts.length < 2 ? "post" : "thread";
+    const single = kind === "post" ? [posts[0] ?? ""] : posts;
     return {
       id: createId("dft"),
       brandId: options.brandId,
       angle,
       kind,
-      posts,
-      lint: lintPosts(posts, prepared.rulebook as VoiceRulebook),
+      posts: single,
+      lint: lintPosts(single, prepared.rulebook as VoiceRulebook),
       status: "pending",
       readyToPost: false,
       createdAt: now,
       updatedAt: now,
       rulebookVersion: prepared.rulebook?.version ?? 1,
+      ...(item.slot
+        ? {
+            job: item.slot.job,
+            format: item.slot.format,
+            hook: item.slot.hook,
+            ...(item.slot.factId ? { factIds: [item.slot.factId] } : {}),
+          }
+        : {}),
+      gate: item.gate,
     };
   });
+  const nextLog: PostLogEntry[] = [
+    ...history,
+    ...drafts.flatMap((draft) =>
+      draft.job && draft.format && draft.hook
+        ? [
+            {
+              angle: (slots.find((slot) => slot.format === draft.format)?.angle ?? "scene") as PostLogEntry["angle"],
+              format: draft.format as PostLogEntry["format"],
+              job: draft.job,
+              hook: draft.hook as PostLogEntry["hook"],
+              opening: openingWords(draft.posts[0] ?? ""),
+              factIds: draft.factIds ?? [],
+              mentionProduct: false,
+            },
+          ]
+        : [],
+    ),
+  ];
 
   for (const draft of drafts) {
     await options.memory.saveDraft(draft);
   }
+  await options.memory.remember({
+    brandId: options.brandId,
+    kind: "note",
+    subject: `motifvox:postlog:${options.brandId}`,
+    tags: ["motifvox", "postlog", `brand:${options.brandId}`],
+    content: renderPostLog(nextLog),
+  });
   await options.memory.commit({
     brandId: options.brandId,
     sessionId: prepared.sessionId,
@@ -89,6 +154,7 @@ export function buildDraftMessages(
   angle: string,
   count: number,
   threads = false,
+  slots: DraftSlot[] = [],
 ): LlmMessage[] {
   const dos = rulebook.rules.filter((rule) => rule.active && rule.kind === "do").map((rule) => `- ${rule.statement}`);
   const donts = rulebook.rules
@@ -121,6 +187,18 @@ export function buildDraftMessages(
         threads
           ? `Produce ${count} drafts. Include at least one thread of 2 to 4 posts.`
           : `Produce ${count} single posts. Do not write a thread. Each draft has one post.`,
+        "Fill the plan slots below. Do not write a post that ignores its job, angle, and format.",
+        slots.length > 0
+          ? slots
+              .map(
+                (slot, index) =>
+                  `Slot ${index + 1}: job ${slot.job}. Angle ${slot.angle}. Format ${slot.format}. Hook ${slot.hook}. Length ${slot.length}. Fact ${slot.factId ?? "none"}. Mention the product name: ${slot.mentionProduct ? "yes" : "no"}.`,
+              )
+              .join("\n")
+          : "",
+        rulebook.facts && rulebook.facts.length > 0
+          ? `Fact sheet, the only claims you may state:\n${rulebook.facts.map((fact) => `- ${fact.id}: ${fact.text}`).join("\n")}`
+          : "",
         "Each post is at most 280 characters. Do not use banned words or phrases.",
         "Do not invent metrics, customers, or quotes.",
         "These drafts are not published. Do not say they have been posted.",

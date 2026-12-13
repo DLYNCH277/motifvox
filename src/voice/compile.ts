@@ -22,6 +22,7 @@ import type {
 import { INTERVIEW_QUESTIONS, questionById } from "./questions.js";
 import { MotifvoxError } from "../errors.js";
 import { stripUrlUserinfo } from "./fetch-site.js";
+import { parseFactLines } from "../craft/craft.js";
 
 const HYPE_WORDS = [
   "unlock",
@@ -194,6 +195,16 @@ export function compileRulebook(input: CompileInput, now = new Date()): VoiceRul
     bannedPhrases: uniqueTerms(bannedPhrases),
     examples,
     notes: notes.join("\n\n"),
+    ...(parseFactLines(answer("facts")).length > 0 ? { facts: parseFactLines(answer("facts")) } : {}),
+    ...(answer("replaces").trim() || answer("why_now").trim()
+      ? {
+          positioning: {
+            for: audience,
+            replaces: normalizeSpace(answer("replaces")),
+            whyNow: normalizeSpace(answer("why_now")),
+          },
+        }
+      : {}),
   };
 }
 

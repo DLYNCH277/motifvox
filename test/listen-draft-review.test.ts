@@ -139,7 +139,7 @@ describe("drafts, review, and results", () => {
       const llm = new ScriptedLlm([
         JSON.stringify({
           drafts: [
-            { kind: "post", posts: ["Unlock your potential with a quick win today."] },
+            { kind: "post", posts: ["Your Tuesday shift ran long again. #quickwin"] },
             {
               kind: "thread",
               posts: ["The rulebook sits next to the draft.", "The voice holds on the second post too."],
@@ -153,6 +153,7 @@ describe("drafts, review, and results", () => {
         memory,
         llm,
         count: 2,
+        threads: true,
       });
       expect(drafts).toHaveLength(2);
       expect(drafts.every((draft) => draft.readyToPost === false && draft.status === "pending")).toBe(true);

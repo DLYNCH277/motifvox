@@ -12,9 +12,10 @@ const clean =
   "Your last three posts drifted. The rulebook sits next to the draft, so the voice holds.";
 
 describe("interview and rulebook", () => {
-  it("asks ten questions and compiles a versioned, falsifiable rulebook", () => {
-    expect(INTERVIEW_QUESTIONS).toHaveLength(10);
+  it("asks the core questions plus optional craft questions and compiles a versioned rulebook", () => {
+    expect(INTERVIEW_QUESTIONS).toHaveLength(16);
     expect(INTERVIEW_QUESTIONS.filter((question) => question.required)).toHaveLength(8);
+    expect(INTERVIEW_QUESTIONS.find((question) => question.id === "facts")?.required).toBe(false);
 
     const rulebook = compileRulebook({
       brandId: "harbor",

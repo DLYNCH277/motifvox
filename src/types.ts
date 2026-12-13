@@ -29,6 +29,8 @@ export interface VoiceRule {
   provenance: RuleProvenance;
   active: boolean;
   seenCount: number;
+  /** How many times the linter matched this rule. Missing means zero. */
+  fireCount?: number;
 }
 
 export interface VoiceExamplePair {
@@ -63,6 +65,12 @@ export interface VoiceRulebook {
   bannedPhrases: string[];
   examples: VoiceExamplePair[];
   notes: string;
+  /** Allow-list of claims. Missing on older rulebooks. */
+  facts?: { id: string; text: string; usedCount: number }[];
+  positioning?: { for: string; replaces: string; whyNow: string };
+  /** How many times each rejection tag has been used. */
+  rejectionCounts?: Partial<Record<"generic" | "off-voice" | "untrue" | "wrong-angle" | "too-long", number>>;
+  productName?: string;
 }
 
 export interface LintViolation {
@@ -96,7 +104,13 @@ export interface Draft {
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
   rejectionReason?: string;
+  rejectionTag?: "generic" | "off-voice" | "untrue" | "wrong-angle" | "too-long";
   rulebookVersion: number;
+  job?: "reach" | "trust" | "convert";
+  format?: string;
+  hook?: string;
+  factIds?: string[];
+  gate?: { passed: boolean; checks: { name: string; pass: boolean; note: string }[] };
 }
 
 export type ApprovalAction = "approve" | "edit" | "reject";
