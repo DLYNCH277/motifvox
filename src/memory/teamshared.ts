@@ -38,9 +38,10 @@ interface BrandIndex {
 /**
  * TeamShared is the only store. Records are addressed by subject
  * (`motifvox:draft:<id>`, `motifvox:rulebook:<brand>:v<n>`, `:latest`) and
- * tagged `motifvox`, `brand:<id>`, and the record kind. Recall uses those
- * filters. A brand index is a hint; listings also recall by tag so a dropped
- * index id is still found.
+ * tagged `motifvox`, `brand:<id>`, and the record kind. Subjects and tags are
+ * stored in lowercase. Recall has no pages: each call asks for a large `k`.
+ * A second write with the same subject supersedes the first. A brand index
+ * is a hint; listings also recall by tag so a dropped index id is still found.
  *
  * Writes call TeamShared before anything else. If the call fails, nothing
  * has been stored. There is no local database.
@@ -97,11 +98,13 @@ export class TeamSharedMemory implements MemoryAdapter {
         : "No outcomes yet.",
       memories.length > 0 ? `Notes:\n${memories.map((memory) => memory.content).join("\n")}` : "",
     ].filter((line) => line.length > 0);
-    const sessionId = createId("ses");
+    await this.openWorkingSession(input.prompt);
     const remote = await this.mcp.callTool("context_prepare", {
       prompt: input.prompt,
-      enrich: true,
+      // Motifvox loads the brand itself. Enrich would pull other pillars, including work items.
+      enrich: false,
       append_session: true,
+      ...(this.remoteSessionId ? { session_id: this.remoteSessionId } : {}),
       ...(input.tokenBudget ? { token_budget: input.tokenBudget } : {}),
       ...(this.options.repo ? { repo: this.options.repo } : {}),
       ...(this.options.github ? { github: this.options.github } : {}),
@@ -114,32 +117,38 @@ export class TeamSharedMemory implements MemoryAdapter {
       .filter((part) => part.trim().length > 0)
       .join("\n\n")
       .slice(0, input.tokenBudget ?? 4000);
-    return { sessionId, additionalContext, rulebook, themes, recentOutcomes };
+    return { sessionId: this.remoteSessionId ?? createId("ses"), additionalContext, rulebook, themes, recentOutcomes };
   }
 
   async commit(input: CommitInput): Promise<void> {
     await this.gate();
     assertBrandId(input.brandId);
+    if (!this.remoteSessionId) await this.openWorkingSession(input.summary);
+    const facts = (input.facts ?? []).map((fact) => ({
+      content: fact.content,
+      kind: fact.kind ?? "note",
+      ...(fact.subject ? { subject: normalizeToken(fact.subject) } : {}),
+      tags: (fact.tags ?? ["motifvox", `brand:${input.brandId}`]).map((tag) => normalizeToken(tag)),
+    }));
     await this.mcp.callTool("context_commit", {
       summary: input.summary,
       close: false,
       ...(this.remoteSessionId ? { session_id: this.remoteSessionId } : {}),
-      ...(input.facts && input.facts.length > 0 ? { facts: input.facts } : {}),
+      ...(facts.length > 0 ? { facts } : {}),
       ...this.scope(),
     });
-    for (const fact of input.facts ?? []) {
-      await this.remember({ brandId: input.brandId, ...fact });
-    }
   }
 
   async remember(input: RememberInput): Promise<void> {
     await this.gate();
     assertBrandId(input.brandId);
+    const subject = input.subject ? normalizeToken(input.subject) : undefined;
+    const tags = (input.tags ?? ["motifvox", `brand:${input.brandId}`]).map((tag) => normalizeToken(tag));
     await this.mcp.callTool("memory_remember", {
       content: input.content,
       kind: input.kind ?? "note",
-      ...(input.subject ? { subject: input.subject } : {}),
-      tags: input.tags ?? ["motifvox", `brand:${input.brandId}`],
+      ...(subject ? { subject } : {}),
+      tags,
       ...this.scope(),
     });
   }
@@ -520,7 +529,7 @@ export class TeamSharedMemory implements MemoryAdapter {
     const values: unknown[] = [];
     for (const hit of hits) {
       if (!belongsToBrand(hit, brandId)) continue;
-      if (hit.subject && !hit.subject.startsWith(`motifvox:${kind}:`)) continue;
+      if (hit.subject && !normalizeToken(hit.subject).startsWith(`motifvox:${kind}:`)) continue;
       const parsed = parseStoredJson<unknown>(hit.content);
       if (parsed) values.push(parsed);
     }
@@ -534,44 +543,75 @@ export class TeamSharedMemory implements MemoryAdapter {
   }
 
   private async pullSubject(subject: string): Promise<RecallHit[]> {
+    const wanted = normalizeToken(subject);
     const hits = await this.recallHits({
-      query: subject,
-      filters: { subject },
+      query: wanted,
+      filters: { subject: wanted },
     });
-    return hits.filter((hit) => hit.subject === subject);
+    return hits.filter((hit) => hit.subject !== undefined && normalizeToken(hit.subject) === wanted);
   }
 
   /**
-   * Asks for up to 50, then follows offset. A page shorter than 20 is the end.
-   * A repeated page also stops the loop, which is what happens if the server ignores offset.
+   * memory_recall has no cursor, offset, or page. A large k returns the whole set.
+   * When the reply is exactly k rows, ask again with a larger k. `truncated: ["records"]`
+   * means the middleware shortened the body; context_retrieve(ref) is the full payload.
    */
   private async recallHits(args: { query: string; filters: Record<string, unknown> }): Promise<RecallHit[]> {
-    const seen = new Set<string>();
-    const all: RecallHit[] = [];
-    let offset = 0;
-    for (let page = 0; page < 20; page += 1) {
-      const result = await this.mcp.callTool("memory_recall", {
-        query: args.query,
-        k: 50,
-        offset,
-        detail: "full",
-        filters: args.filters,
-        ...(this.options.repo ? { repo: this.options.repo } : {}),
-        ...(this.options.github ? { github: this.options.github } : {}),
-      });
-      const hits = extractRecords(result).filter((hit) => !relaxedAndUnscoped(result, hit));
-      let added = 0;
-      for (const hit of hits) {
-        const key = `${hit.subject ?? ""}\n${hit.createdAt ?? ""}\n${hit.content}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        all.push(hit);
-        added += 1;
+    const filters = normalizeFilters(args.filters);
+    let k = RECALL_K;
+    for (;;) {
+      const result = await this.retrieveIfTruncated(
+        await this.mcp.callTool("memory_recall", {
+          query: args.query,
+          k,
+          detail: "full",
+          include_superseded: false,
+          filters,
+          ...(this.options.namespace ? { namespace: this.options.namespace } : {}),
+        }),
+      );
+      if (isFilterRelaxed(result)) return [];
+      const rawCount = extractRecords(result).length;
+      const hits = extractRecords(result).filter((hit) => keepRecallHit(hit, filters));
+      if (rawCount < k || k >= RECALL_K_MAX) {
+        if (rawCount >= k) {
+          console.warn(
+            `TeamShared recall returned ${rawCount} records, the requested cap of ${k}. The list may be incomplete.`,
+          );
+        }
+        return hits;
       }
-      if (added === 0 || hits.length < 20) break;
-      offset += hits.length;
+      const next = Math.min(k * 2, RECALL_K_MAX);
+      console.warn(`TeamShared recall hit its cap of ${k} records. Asking again with k=${next}.`);
+      k = next;
     }
-    return all;
+  }
+
+  private async retrieveIfTruncated(result: unknown): Promise<unknown> {
+    const record = jsonRecord(result);
+    const truncated = record?.truncated;
+    if (!Array.isArray(truncated) || !truncated.includes("records")) return result;
+    const ref = stringField(result, ["ref", "ccr_ref"]);
+    if (!ref) {
+      throw new MotifvoxError(
+        "teamshared_truncated",
+        "TeamShared shortened a recall and did not include a ref for the full records.",
+      );
+    }
+    return this.mcp.callTool("context_retrieve", { ref });
+  }
+
+  /** Open the working session before context_prepare and context_commit. */
+  private async openWorkingSession(topic: string): Promise<void> {
+    if (this.remoteSessionId) return;
+    const opened = await this.mcp.callTool("memory_session_open", {
+      topic,
+      ...(this.options.agent ? { agent: this.options.agent } : {}),
+      ...(this.options.repo ? { repo: this.options.repo } : {}),
+      ...(this.options.github ? { github: this.options.github } : {}),
+    });
+    const id = stringField(opened, ["session_id", "sessionId"]);
+    if (id) this.remoteSessionId = id;
   }
 
   private scope(): Record<string, string> {
@@ -703,21 +743,58 @@ function isMissingSkill(error: unknown): boolean {
   return /not found|unknown skill|no such skill|404/i.test(message);
 }
 
+const RECALL_K = 500;
+const RECALL_K_MAX = 10_000;
+const RECALL_FILTER_KEYS = new Set(["kind", "pillar", "subject", "tags", "since", "until"]);
+const BRAND_PILLARS = new Set(["semantic", "episodic"]);
+const BRAND_KINDS = new Set(["fact", "preference", "event", "note", "outreach"]);
+
+interface RecallFilters {
+  kind?: string;
+  pillar?: string;
+  subject?: string;
+  tags?: string[];
+}
+
 interface RecallHit {
   subject?: string;
   content: string;
   tags: string[];
   createdAt?: string;
-  updatedAt?: string;
+  /** Memory row status. Missing means the server did not say, so the row is treated as active. */
+  rowStatus?: string;
+  pillar?: string;
+  kind?: string;
+  supersededBy?: string;
 }
 
-const STATUS_RANK: Record<string, number> = { approved: 3, pending: 2, rejected: 1 };
+function normalizeToken(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+function normalizeFilters(filters: Record<string, unknown>): RecallFilters {
+  for (const key of Object.keys(filters)) {
+    if (!RECALL_FILTER_KEYS.has(key)) {
+      throw new MotifvoxError("invalid_filter", `TeamShared memory_recall rejects unknown filter key "${key}".`);
+    }
+  }
+  const subject = typeof filters.subject === "string" ? normalizeToken(filters.subject) : undefined;
+  const kind = typeof filters.kind === "string" ? normalizeToken(filters.kind) : undefined;
+  const pillar = typeof filters.pillar === "string" ? normalizeToken(filters.pillar) : undefined;
+  const tags = Array.isArray(filters.tags) ? filters.tags.map((tag) => normalizeToken(String(tag))) : undefined;
+  return {
+    ...(subject ? { subject } : {}),
+    ...(kind ? { kind } : {}),
+    ...(pillar ? { pillar } : {}),
+    ...(tags ? { tags } : {}),
+  };
+}
 
 function extractRecords(result: unknown): RecallHit[] {
   const record = jsonRecord(result);
   if (!record) return [];
   const records = record.records ?? record.results ?? record.hits;
-  const rows = Array.isArray(records) ? records : record.content ? [record] : [];
+  const rows = Array.isArray(records) ? records : typeof record.content === "string" ? [record] : [];
   return rows.flatMap((item) => {
     const row = jsonRecord(item);
     if (!row || typeof row.content !== "string") return [];
@@ -728,62 +805,63 @@ function extractRecords(result: unknown): RecallHit[] {
         content: row.content,
         tags,
         ...(typeof row.created_at === "string" ? { createdAt: row.created_at } : {}),
-        ...(typeof row.updated_at === "string" ? { updatedAt: row.updated_at } : {}),
+        ...(typeof row.status === "string" ? { rowStatus: normalizeToken(row.status) } : {}),
+        ...(typeof row.pillar === "string" ? { pillar: normalizeToken(row.pillar) } : {}),
+        ...(typeof row.kind === "string" ? { kind: normalizeToken(row.kind) } : {}),
+        ...(typeof row.superseded_by === "string" ? { supersededBy: row.superseded_by } : {}),
       },
     ];
   });
 }
 
+function isFilterRelaxed(result: unknown): boolean {
+  const record = jsonRecord(result);
+  return record?.filter_relaxed === true;
+}
+
+function keepRecallHit(hit: RecallHit, filters: RecallFilters): boolean {
+  if (hit.rowStatus === "superseded") return false;
+  if (hit.pillar && !BRAND_PILLARS.has(hit.pillar)) return false;
+  if (hit.kind && !BRAND_KINDS.has(hit.kind)) return false;
+  if (filters.subject && (hit.subject === undefined || normalizeToken(hit.subject) !== filters.subject)) return false;
+  if (filters.kind && hit.kind && hit.kind !== filters.kind) return false;
+  if (filters.pillar && hit.pillar && hit.pillar !== filters.pillar) return false;
+  if (filters.tags && !filters.tags.every((tag) => hit.tags.some((item) => normalizeToken(item) === tag))) return false;
+  return true;
+}
+
 function belongsToBrand(hit: RecallHit, brandId: string): boolean {
-  const brands = hit.tags.filter((tag) => tag.startsWith("brand:")).map((tag) => tag.slice("brand:".length));
-  if (brands.some((brand) => brand !== brandId)) return false;
+  const wanted = normalizeToken(brandId);
+  const brands = hit.tags
+    .map((tag) => normalizeToken(tag))
+    .filter((tag) => tag.startsWith("brand:"))
+    .map((tag) => tag.slice("brand:".length));
+  if (brands.some((brand) => brand !== wanted)) return false;
   const encoded = encodedBrand(hit.subject);
-  if (encoded && encoded !== brandId) return false;
-  return brands.includes(brandId) || encoded === brandId;
+  if (encoded && encoded !== wanted) return false;
+  return brands.includes(wanted) || encoded === wanted;
 }
 
 function encodedBrand(subject: string | undefined): string | undefined {
-  if (!subject?.startsWith("motifvox:")) return undefined;
-  const [, kind, third] = subject.split(":");
+  if (!subject) return undefined;
+  const normalized = normalizeToken(subject);
+  if (!normalized.startsWith("motifvox:")) return undefined;
+  const [, kind, third] = normalized.split(":");
   if (kind === "rulebook" || kind === "index" || kind === "note") return third;
   return undefined;
 }
 
-function relaxedAndUnscoped(result: unknown, hit: RecallHit): boolean {
-  const record = jsonRecord(result);
-  if (record?.filter_relaxed !== true) return false;
-  return hit.tags.every((tag) => !tag.startsWith("brand:")) && !encodedBrand(hit.subject);
-}
-
+/** Prefer an active row, then the newest created_at. Memory rows have no updated_at. */
 function pickBest(hits: RecallHit[]): RecallHit | undefined {
   return hits.reduce<RecallHit | undefined>((best, hit) => {
     if (!best) return hit;
-    const left = rankHit(hit);
-    const right = rankHit(best);
-    if (left.richness !== right.richness) return left.richness > right.richness ? hit : best;
-    if (left.time !== right.time) return left.time > right.time ? hit : best;
-    return left.status > right.status ? hit : best;
+    const leftActive = hit.rowStatus === "superseded" ? 0 : 1;
+    const rightActive = best.rowStatus === "superseded" ? 0 : 1;
+    if (leftActive !== rightActive) return leftActive > rightActive ? hit : best;
+    const leftTime = hit.createdAt ?? "";
+    const rightTime = best.createdAt ?? "";
+    return leftTime >= rightTime ? hit : best;
   }, undefined);
-}
-
-function rankHit(hit: RecallHit): { time: string; status: number; richness: number } {
-  const parsed = parseStoredJson<Record<string, unknown>>(hit.content);
-  const time =
-    textOf(parsed?.updatedAt) ||
-    textOf(parsed?.recordedAt) ||
-    textOf(parsed?.capturedAt) ||
-    textOf(parsed?.at) ||
-    hit.updatedAt ||
-    hit.createdAt ||
-    "";
-  const status = STATUS_RANK[textOf(parsed?.status) ?? ""] ?? 0;
-  const richness = Array.isArray(parsed?.draftIds) ? parsed.draftIds.length : 0;
-  const versions = Array.isArray(parsed?.rulebookVersions) ? parsed.rulebookVersions.length : 0;
-  return { time, status, richness: richness + versions };
-}
-
-function textOf(value: unknown): string {
-  return typeof value === "string" ? value : "";
 }
 
 function parseStoredJson<T>(content: string): T | null {
