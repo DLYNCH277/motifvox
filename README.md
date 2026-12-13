@@ -102,8 +102,8 @@ Copy `.env.example`. Blank values are ignored. Do not commit `.env`.
 | `LLM_BASE_URL` | no | Default `https://api.openai.com/v1` |
 | `LLM_MODEL` | no | Default `gpt-4o-mini` |
 | `X_BEARER_TOKEN` | for `listen` | X API v2 app-only bearer. Reads only |
-| `TEAMSHARED_MCP_URL` | yes, except `doctor` | Streamable HTTP endpoint |
-| `TEAMSHARED_API_KEY` | yes, except `doctor` | Bearer token. Sent only as `Authorization` |
+| `TEAMSHARED_MCP_URL` | yes, except `doctor` | Streamable HTTP endpoint. `https://teamshared.com/mcp`, or `https://teamshared.com/o/ORG_SLUG/mcp` to pin one org |
+| `TEAMSHARED_API_KEY` | yes, except `doctor` | Bearer token. It starts with `tsk_` and is sent only as `Authorization` |
 | `MOTIFVOX_NAMESPACE` | no | TeamShared container, for example `project:motifvox` |
 | `MOTIFVOX_GITHUB` | no | `owner/repo` tag on memories |
 | `MOTIFVOX_REPO` | no | Workspace slug tag |
@@ -111,6 +111,8 @@ Copy `.env.example`. Blank values are ignored. Do not commit `.env`.
 | `MOTIFVOX_WORK_PARENT_ID` | no | When set, approve also opens a TeamShared `external_send` gate. The gate does not post |
 
 `motifvox doctor` prints `set` or `missing` and does not echo secret values.
+
+The TeamShared URL is Streamable HTTP. Motifvox posts `initialize` with protocol `2025-03-26`, `Authorization: Bearer`, and `Accept: application/json, text/event-stream`. The server answers `200` with an `mcp-session-id` header. The body may be plain JSON or an SSE frame (`event: message`, then `data:`). Motifvox then posts `notifications/initialized`. Every later request sends `Mcp-Session-Id`. A call without that header is HTTP 400, `Missing session ID`. If a later call says the session is missing or expired, Motifvox opens a new session once and retries that call once.
 
 ### TeamShared tools this build calls
 

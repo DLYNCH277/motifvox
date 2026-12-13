@@ -151,7 +151,7 @@ describe("MCP HTTP transport", () => {
         const parsed = JSON.parse(body) as { method: string };
         seen.push({
           method: parsed.method,
-          ...(headers["mcp-session-id"] ? { session: headers["mcp-session-id"] } : {}),
+          ...(headerValue(headers, "mcp-session-id") ? { session: headerValue(headers, "mcp-session-id") } : {}),
           authorization: headers.authorization ?? "",
           body,
         });
@@ -199,7 +199,111 @@ describe("MCP HTTP transport", () => {
       interpretToolResult({ content: [{ type: "text", text: "skill not found" }], isError: true }),
     ).toThrow(/skill not found/);
   });
+
+  it("speaks the streamable HTTP handshake and opens a new session once when the old one is missing", async () => {
+    const seen: { method: string; session: string; accept: string; authorization: string }[] = [];
+    let sessions = 0;
+    let toolPosts = 0;
+    const transport = new HttpMcpTransport({
+      url: "https://teamshared.com/mcp",
+      apiKey: "tsk_test_secret",
+      fetchImpl: async (_url, init) => {
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        const parsed = JSON.parse(String(init?.body)) as { method: string; params?: { protocolVersion?: string } };
+        const session = headerValue(headers, "mcp-session-id");
+        seen.push({
+          method: parsed.method,
+          session,
+          accept: headerValue(headers, "accept"),
+          authorization: headerValue(headers, "authorization"),
+        });
+        if (parsed.method !== "initialize" && !session) {
+          return missingSession();
+        }
+        if (parsed.method === "initialize") {
+          expect(parsed.params?.protocolVersion).toBe("2025-03-26");
+          sessions += 1;
+          return new Response(sse({ protocolVersion: "2025-03-26", capabilities: {} }), {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "mcp-session-id": `sess_${sessions}` },
+          });
+        }
+        if (parsed.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        toolPosts += 1;
+        if (toolPosts === 1) return missingSession();
+        return new Response(sse({ content: [{ type: "text", text: JSON.stringify({ ok: true }) }] }), {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    const result = await transport.callTool("memory_recall", { query: "" });
+    expect(result).toEqual({ ok: true });
+    expect(seen.map((call) => call.method)).toEqual([
+      "initialize",
+      "notifications/initialized",
+      "tools/call",
+      "initialize",
+      "notifications/initialized",
+      "tools/call",
+    ]);
+    expect(seen[1]?.session).toBe("sess_1");
+    expect(seen[2]?.session).toBe("sess_1");
+    expect(seen[5]?.session).toBe("sess_2");
+    expect(seen.every((call) => call.accept === "application/json, text/event-stream")).toBe(true);
+    expect(seen.every((call) => call.authorization === "Bearer tsk_test_secret")).toBe(true);
+    expect(seen[0]?.session).toBe("");
+
+    await expect(transport.callTool("tools/list", {})).rejects.toThrow(/will not call/);
+  });
+
+  it("does not keep opening sessions when the new one is missing too", async () => {
+    let posts = 0;
+    const transport = new HttpMcpTransport({
+      url: "https://teamshared.com/o/example/mcp",
+      apiKey: "tsk_test_secret",
+      fetchImpl: async (_url, init) => {
+        posts += 1;
+        const parsed = JSON.parse(String(init?.body)) as { method: string };
+        if (parsed.method === "initialize") {
+          return new Response(sse({ protocolVersion: "2025-03-26" }), {
+            status: 200,
+            headers: { "mcp-session-id": "sess_dead" },
+          });
+        }
+        if (parsed.method === "notifications/initialized") return new Response(null, { status: 202 });
+        return missingSession();
+      },
+    });
+    try {
+      await transport.callTool("memory_recall", { query: "" });
+      expect.unreachable();
+    } catch (error) {
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toMatch(/session/);
+      expect((error as Error).message).not.toContain("tsk_test_secret");
+    }
+    expect(posts).toBe(6);
+  });
 });
+
+function headerValue(headers: Record<string, string>, name: string): string {
+  const found = Object.entries(headers).find(([key]) => key.toLowerCase() === name.toLowerCase());
+  return found?.[1] ?? "";
+}
+
+function sse(result: unknown): string {
+  return `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result })}\n\n`;
+}
+
+function missingSession(): Response {
+  return new Response(JSON.stringify({ error: { code: -32600, message: "Bad Request: Missing session ID" } }), {
+    status: 400,
+    headers: { "content-type": "application/json" },
+  });
+}
 
 describe("config", () => {
   it("ignores blank env values and treats local mode as removed", () => {

@@ -46,9 +46,12 @@ export interface HttpMcpOptions {
 }
 
 /**
- * Minimal MCP Streamable HTTP client.
- * Sends JSON-RPC initialize, then tools/call. The bearer token stays in the
- * Authorization header and is never written into errors.
+ * Streamable HTTP client for TeamShared.
+ * POST initialize (protocol 2025-03-26) with the bearer token. The reply is
+ * JSON or an SSE `event: message` frame, plus an mcp-session-id header.
+ * notifications/initialized follows. Every later request sends that session
+ * id. A missing or expired session is opened again once, then the call is
+ * retried once. The bearer token stays out of error text.
  */
 export class HttpMcpTransport implements McpTransport {
   private sessionId: string | undefined;
@@ -64,6 +67,7 @@ export class HttpMcpTransport implements McpTransport {
     try {
       await this.ensureSession();
     } catch (error) {
+      if (error instanceof MotifvoxError && error.code === "mcp_session_expired") throw error;
       throw new MotifvoxError(
         "teamshared_unreachable",
         "TeamShared can't be reached. Check TEAMSHARED_MCP_URL and TEAMSHARED_API_KEY. Nothing was written.",
@@ -74,9 +78,22 @@ export class HttpMcpTransport implements McpTransport {
 
   async callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
     assertMotifvoxTool(name);
+    return this.invoke(name, args, true);
+  }
+
+  private async invoke(name: string, args: Record<string, unknown>, allowRetry: boolean): Promise<unknown> {
     await this.connect();
-    const result = await this.rpc("tools/call", { name, arguments: args });
-    return interpretToolResult(result);
+    try {
+      const result = await this.rpc("tools/call", { name, arguments: args });
+      return interpretToolResult(result);
+    } catch (error) {
+      if (allowRetry && error instanceof MotifvoxError && error.code === "mcp_session_expired") {
+        this.initialized = false;
+        this.sessionId = undefined;
+        return this.invoke(name, args, false);
+      }
+      throw error;
+    }
   }
 
   private async ensureSession(): Promise<void> {
@@ -90,6 +107,9 @@ export class HttpMcpTransport implements McpTransport {
       },
       { sendSession: false },
     );
+    if (!this.sessionId) {
+      throw new MotifvoxError("mcp_session_expired", "TeamShared did not return an MCP session id.");
+    }
     await this.notify("notifications/initialized");
     this.initialized = true;
   }
@@ -100,31 +120,48 @@ export class HttpMcpTransport implements McpTransport {
     options?: { sendSession?: boolean },
   ): Promise<unknown> {
     const id = this.nextId++;
-    const response = await this.fetchImpl(this.options.url, {
-      method: "POST",
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      headers: this.headers(options?.sendSession !== false),
-      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
-    });
-    const session = response.headers.get("mcp-session-id");
-    if (session) this.sessionId = session;
+    const response = await this.post(JSON.stringify({ jsonrpc: "2.0", id, method, params }), options?.sendSession !== false);
     const body = await response.text();
+    this.noteSession(response);
     if (!response.ok) {
+      if (isMissingSession(response.status, body)) {
+        throw new MotifvoxError("mcp_session_expired", "TeamShared MCP session is missing or expired.");
+      }
       throw new MotifvoxError("mcp_http_error", `TeamShared MCP ${method} failed (${response.status}).`);
     }
-    return parseRpcBody(body);
+    try {
+      return parseRpcBody(body);
+    } catch (error) {
+      if (error instanceof MotifvoxError && error.code === "mcp_rpc_error" && isMissingSession(200, error.message)) {
+        throw new MotifvoxError("mcp_session_expired", "TeamShared MCP session is missing or expired.");
+      }
+      throw error;
+    }
   }
 
   private async notify(method: string): Promise<void> {
-    const response = await this.fetchImpl(this.options.url, {
+    const response = await this.post(JSON.stringify({ jsonrpc: "2.0", method }), true);
+    const body = await response.text();
+    this.noteSession(response);
+    if (response.ok || response.status === 202 || response.status === 204) return;
+    if (isMissingSession(response.status, body)) {
+      throw new MotifvoxError("mcp_session_expired", "TeamShared MCP session is missing or expired.");
+    }
+    throw new MotifvoxError("mcp_http_error", `TeamShared MCP ${method} failed (${response.status}).`);
+  }
+
+  private post(body: string, sendSession: boolean): Promise<Response> {
+    return this.fetchImpl(this.options.url, {
       method: "POST",
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      headers: this.headers(true),
-      body: JSON.stringify({ jsonrpc: "2.0", method }),
+      headers: this.headers(sendSession),
+      body,
     });
-    if (!response.ok && response.status !== 202 && response.status !== 204) {
-      throw new MotifvoxError("mcp_http_error", `TeamShared MCP ${method} failed (${response.status}).`);
-    }
+  }
+
+  private noteSession(response: Response): void {
+    const session = response.headers.get("mcp-session-id");
+    if (session) this.sessionId = session;
   }
 
   private headers(sendSession: boolean): Record<string, string> {
@@ -134,7 +171,7 @@ export class HttpMcpTransport implements McpTransport {
       authorization: `Bearer ${this.options.apiKey}`,
     };
     if (sendSession && this.sessionId) {
-      headers["mcp-session-id"] = this.sessionId;
+      headers["Mcp-Session-Id"] = this.sessionId;
       headers["mcp-protocol-version"] = "2025-03-26";
     }
     return headers;
@@ -183,6 +220,11 @@ export function interpretToolResult(raw: unknown): unknown {
   } catch {
     return text;
   }
+}
+
+function isMissingSession(status: number, body: string): boolean {
+  if (status !== 200 && status !== 400 && status !== 404) return false;
+  return /missing session id|session expired|unknown session|session not found/i.test(body);
 }
 
 function lastSseData(body: string): string {
