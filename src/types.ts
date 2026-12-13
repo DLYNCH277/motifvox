@@ -220,6 +220,8 @@ export interface MemoryAdapter {
 
   saveRulebook(rulebook: VoiceRulebook): Promise<void>;
   getRulebook(brandId: string, version?: number): Promise<VoiceRulebook | null>;
+  /** Version numbers that exist, including merged and superseded rows. */
+  storedRulebookVersions(brandId: string): Promise<number[]>;
   listRulebooks(brandId: string): Promise<VoiceRulebook[]>;
 
   saveDraft(draft: Draft, options?: { ifUpdatedAt?: string }): Promise<void>;

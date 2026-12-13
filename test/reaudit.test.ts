@@ -108,7 +108,7 @@ describe("re-audit of the TeamShared-only store", () => {
       const loaded = await fresh.getRulebook("harbor");
       expect(loaded?.version).toBe(2);
       expect(loaded?.audience).toBe("Newer operators");
-      expect(fake.rows.some((row) => row.subject.endsWith(":latest") && row.content.includes('"version":1'))).toBe(
+      expect(fake.rows.some((row) => row.subject.endsWith(":latest") && row.content.includes('"latestVersion":1'))).toBe(
         true,
       );
       fresh.close();

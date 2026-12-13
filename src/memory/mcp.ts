@@ -11,6 +11,7 @@ const ALLOWED_TOOLS = new Set([
   "memory_session_open",
   "memory_remember",
   "memory_recall",
+  "memory_get",
   "memory_skill_get",
   "request_gated_approval",
   "review_decide",

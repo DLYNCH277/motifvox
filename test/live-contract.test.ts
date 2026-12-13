@@ -35,7 +35,7 @@ describe("live TeamShared contract", () => {
         content: stored({
           brandId: "harbor",
           rulebookVersions: [],
-          draftIds: ["dft_1"],
+          draftIds: Array.from({ length: 51 }, (_item, index) => `dft_${index + 1}`),
           outcomeIds: [],
           logIds: [],
           listenIds: [],
@@ -53,7 +53,7 @@ describe("live TeamShared contract", () => {
       expect(listed).toHaveLength(51);
       expect(listed.map((item) => item.id)).toContain("dft_51");
       const recall = fake.calls.filter((call) => call.name === "memory_recall");
-      expect(recall.every((call) => call.args.k === 500)).toBe(true);
+      expect(recall.every((call) => call.args.k === 50)).toBe(true);
       expect(recall.every((call) => !("offset" in call.args))).toBe(true);
       expect(recall.every((call) => call.args.scope === undefined)).toBe(true);
     } finally {
@@ -81,7 +81,7 @@ describe("live TeamShared contract", () => {
       ).rejects.toThrow(/unknown filter key/);
       const prefix = (await fake.transport.callTool("memory_recall", {
         query: "",
-        k: 500,
+        k: 50,
         filters: { subject: "motifvox:note" },
       })) as { filter_relaxed?: boolean };
       expect(prefix.filter_relaxed).toBe(true);
@@ -211,7 +211,7 @@ describe("live TeamShared contract", () => {
       expect(prepare?.args.enrich).toBe(false);
       expect(prepare?.args.session_id).toBe("ses_open");
       expect(prepare?.args.scope).toBeUndefined();
-      const commit = fake.calls.find((call) => call.name === "context_commit");
+      const commit = fake.calls.find((call) => call.name === "context_commit" && Array.isArray(call.args.facts));
       expect(commit?.args.facts).toBeDefined();
       expect(fake.calls.some((call) => call.name === "memory_remember")).toBe(false);
       expect(fake.calls.every((call) => call.args.scope === undefined || !JSON.stringify(call.args.scope).includes("all"))).toBe(
@@ -227,23 +227,40 @@ describe("live TeamShared contract", () => {
     }
   });
 
-  it("loads a size-truncated recall through context_retrieve and bumps k when the cap is full", async () => {
-    const warnings: string[] = [];
-    const original = console.warn;
-    console.warn = (message?: unknown) => {
-      warnings.push(String(message));
-    };
-    const calls: string[] = [];
+  it("reads a compressed recall through _teamshared.ref and memory_get", async () => {
     const full = draft({ id: "dft_full", posts: ["The full record."] });
-    let recallCount = 0;
+    const calls: { name: string; args: Record<string, unknown> }[] = [];
     const transport: McpTransport = {
       async callTool(name, args) {
-        calls.push(name);
+        calls.push({ name, args });
         if (name === "context_retrieve") {
           expect(args.ref).toBe("ccr_full");
           return {
+            ref: "ccr_full",
+            found: true,
+            content: JSON.stringify({
+              records: [
+                {
+                  id: "mem_full",
+                  subject: "motifvox:draft:dft_full",
+                  content: "x".repeat(48),
+                  tags: ["motifvox", "brand:harbor", "draft"],
+                  status: "active",
+                  kind: "note",
+                  pillar: "semantic",
+                  created_at: "2026-12-08T00:00:00.000Z",
+                },
+              ],
+            }),
+          };
+        }
+        if (name === "memory_get") {
+          const ids = Array.isArray(args.ids) ? args.ids.map(String) : [];
+          expect(ids.length).toBeLessThanOrEqual(25);
+          return {
             records: [
               {
+                id: "mem_full",
                 subject: "motifvox:draft:dft_full",
                 content: stored(full),
                 tags: ["motifvox", "brand:harbor", "draft"],
@@ -256,54 +273,31 @@ describe("live TeamShared contract", () => {
           };
         }
         if (name === "memory_recall") {
-          recallCount += 1;
-          const k = typeof args.k === "number" ? args.k : 8;
-          if (args.filters && typeof args.filters === "object" && "subject" in args.filters) {
-            if (String((args.filters as { subject: unknown }).subject) === "motifvox:draft:dft_full") {
-              return { truncated: ["records"], ref: "ccr_full", records: [{ content: "short" }] };
-            }
-            if (k < 1000) {
-              return {
-                records: Array.from({ length: k }, () => ({
-                  subject: "motifvox:draft:dft_cap",
-                  content: stored(draft({ id: "dft_cap" })),
-                  tags: ["motifvox", "brand:harbor", "draft"],
-                  status: "active",
-                  kind: "note",
-                  pillar: "semantic",
-                  created_at: "2026-12-08T00:00:00.000Z",
-                })),
-              };
-            }
-            return {
-              records: [
-                {
-                  subject: "motifvox:draft:dft_cap",
-                  content: stored(draft({ id: "dft_cap", posts: ["After the bump."] })),
-                  tags: ["motifvox", "brand:harbor", "draft"],
-                  status: "active",
-                  kind: "note",
-                  pillar: "semantic",
-                  created_at: "2026-12-08T00:00:00.000Z",
-                },
-              ],
-            };
-          }
-          return { records: [] };
+          expect(args.k).toBe(50);
+          return {
+            _teamshared: { compressed: true, ref: "ccr_full", note: "text was shortened" },
+            records: [
+              {
+                id: "mem_full",
+                subject: "motifvox:draft:dft_full",
+                content: "short",
+                tags: ["motifvox", "brand:harbor", "draft"],
+                status: "active",
+                kind: "note",
+                pillar: "semantic",
+                created_at: "2026-12-08T00:00:00.000Z",
+              },
+            ],
+          };
         }
         return { ok: true };
       },
     };
     const memory = new TeamSharedMemory(transport);
-    try {
-      expect((await memory.getDraft("dft_full"))?.posts).toEqual(["The full record."]);
-      expect(calls).toContain("context_retrieve");
-      expect((await memory.getDraft("dft_cap"))?.posts).toEqual(["After the bump."]);
-      expect(recallCount).toBeGreaterThan(1);
-      expect(warnings.some((warning) => /asking again with k=/i.test(warning))).toBe(true);
-    } finally {
-      console.warn = original;
-      memory.close();
-    }
+    expect((await memory.getDraft("dft_full"))?.posts).toEqual(["The full record."]);
+    expect(calls.some((call) => call.name === "context_retrieve")).toBe(true);
+    expect(calls.some((call) => call.name === "memory_get")).toBe(true);
+    expect(calls.some((call) => call.name === "memory_recall" && call.args.k === 500)).toBe(false);
+    memory.close();
   });
 });

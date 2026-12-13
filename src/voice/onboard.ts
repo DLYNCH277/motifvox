@@ -77,8 +77,10 @@ async function saveOnboardingRulebook(
   compiled: VoiceRulebook,
 ): Promise<VoiceRulebook> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    const known = await memory.storedRulebookVersions(compiled.brandId);
     const current = await memory.getRulebook(compiled.brandId);
-    const version = current ? current.version + 1 : 1;
+    const highest = known.reduce((max, version) => Math.max(max, version), current?.version ?? 0);
+    const version = highest + 1;
     const rulebook: VoiceRulebook = {
       ...compiled,
       version,

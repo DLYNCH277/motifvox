@@ -16,7 +16,7 @@ import { recordOutcome, summarizeOutcomes } from "../results/tracker.js";
 import type { DraftStatus, MemoryAdapter } from "../types.js";
 import { onboard } from "../voice/onboard.js";
 import { INTERVIEW_QUESTIONS } from "../voice/questions.js";
-import { flag, flagList, parseArgs, type ParsedArgs } from "./args.js";
+import { flag, flagBool, flagList, parseArgs, type ParsedArgs } from "./args.js";
 import { loadDotEnv } from "./dotenv.js";
 import { parseAnswersFile, parseSamples, parseThread, readText } from "./files.js";
 
@@ -35,7 +35,7 @@ Nothing in Phase 1 posts to X or anywhere else. Approve means ready-to-post.
 
   motifvox onboard --brand id [--url URL] [--samples file] [--handle name] [--answers file.json]
   motifvox listen --brand id --keywords "a, b" [--accounts "name"]
-  motifvox draft --brand id --angle "text" [--count 3]
+  motifvox draft --brand id --angle "text" [--count 3] [--threads]
   motifvox review list --brand id [--status pending]
   motifvox review approve --id draftId [--note text]
   motifvox review edit --id draftId (--text "post" | --file thread.txt)
@@ -195,6 +195,7 @@ async function draftCommand(
     memory,
     llm: createLlmProvider(config),
     ...(count ? { count: Number(count) } : {}),
+    ...(flagBool(args, "threads") ? { threads: true } : {}),
   });
   const human = drafts
     .map((draft) => {

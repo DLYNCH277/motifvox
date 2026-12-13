@@ -35,7 +35,8 @@ function memoryServer(options?: { failRemember?: boolean; failCommit?: boolean }
       calls.push({ name, args });
       if (options?.failRemember && name === "memory_remember") throw new Error("remote remember failed");
       if (options?.failCommit && name === "context_commit") throw new Error("remote commit failed");
-      if (name === "memory_skill_get") throw new Error("skill not found");
+      if (name === "memory_skill_get") throw new Error(`No active skill named '${String(args.name ?? "motifvox-voice")}'`);
+      if (name === "memory_session_open") return { session_id: "ses_open" };
       if (name === "memory_remember") {
         store.set(String(args.subject ?? ""), {
           content: String(args.content),
@@ -277,7 +278,7 @@ describe("audit findings that the first suite missed", () => {
   });
 
   it("keeps a saved draft when the session commit fails, so the turn can be recovered", async () => {
-    const { memory } = fakeTeamShared({ failCommit: true });
+    const { memory } = fakeTeamShared({ failCommitAfter: 1 });
     await memory.saveRulebook(compileRulebook({ brandId: "harbor", answers: sampleAnswers() }));
     await expect(
       generateDrafts({

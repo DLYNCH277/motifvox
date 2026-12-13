@@ -7,7 +7,8 @@ export interface MotifvoxConfig {
   github?: string;
   repo?: string;
   namespace?: string;
-  agent: string;
+  /** Set only when MOTIFVOX_AGENT is set. Omitted so the API key's own agent owns the session. */
+  agent?: string;
   workParentId?: string;
   teamsharedUrl?: string;
   teamsharedKeySet: boolean;
@@ -30,6 +31,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): MotifvoxConfig
   const github = envStr(env, "MOTIFVOX_GITHUB");
   const repo = envStr(env, "MOTIFVOX_REPO");
   const namespace = envStr(env, "MOTIFVOX_NAMESPACE");
+  const agent = envStr(env, "MOTIFVOX_AGENT");
   const workParentId = envStr(env, "MOTIFVOX_WORK_PARENT_ID");
   const xBearerToken = envStr(env, "X_BEARER_TOKEN");
   const llmKey = envStr(env, "LLM_API_KEY");
@@ -39,7 +41,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): MotifvoxConfig
     ...(github ? { github } : {}),
     ...(repo ? { repo } : {}),
     ...(namespace ? { namespace } : {}),
-    agent: envStr(env, "MOTIFVOX_AGENT") ?? "motifvox",
+    ...(agent ? { agent } : {}),
     ...(workParentId ? { workParentId } : {}),
     ...(mcpUrl ? { teamsharedUrl: mcpUrl } : {}),
     teamsharedKeySet: Boolean(apiKey),
