@@ -29,7 +29,7 @@ export function createMemory(config: MotifvoxConfig, transport?: McpTransport): 
       apiKey: teamshared.apiKey,
     });
   return new TeamSharedMemory(mcp, {
-    agent: config.agent,
+    ...(config.agent ? { agent: config.agent } : {}),
     ...(config.namespace ? { namespace: config.namespace } : {}),
     ...(config.github ? { github: config.github } : {}),
     ...(config.repo ? { repo: config.repo } : {}),

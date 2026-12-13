@@ -19,6 +19,8 @@ export async function generateDrafts(options: {
   memory: MemoryAdapter;
   llm: LlmProvider;
   count?: number;
+  /** When true, the model may write a short thread. Otherwise every draft is one post. */
+  threads?: boolean;
   now?: () => Date;
 }): Promise<Draft[]> {
   const angle = options.angle.trim();
@@ -38,7 +40,7 @@ export async function generateDrafts(options: {
 
   const raw = await options.llm.complete({
     temperature: 0.7,
-    messages: buildDraftMessages(prepared.rulebook, prepared, angle, count),
+    messages: buildDraftMessages(prepared.rulebook, prepared, angle, count, options.threads === true),
   });
   const specs = parseDraftResponse(raw).slice(0, count);
   if (specs.length === 0) {
@@ -86,6 +88,7 @@ export function buildDraftMessages(
   prepared: PreparedContext,
   angle: string,
   count: number,
+  threads = false,
 ): LlmMessage[] {
   const dos = rulebook.rules.filter((rule) => rule.active && rule.kind === "do").map((rule) => `- ${rule.statement}`);
   const donts = rulebook.rules
@@ -115,7 +118,9 @@ export function buildDraftMessages(
       content: [
         "You write X posts for one business. Sound like that business. Follow the voice rulebook exactly.",
         "Return JSON only, with this shape: {\"drafts\":[{\"kind\":\"post\",\"posts\":[\"...\"]},{\"kind\":\"thread\",\"posts\":[\"...\",\"...\"]}]}",
-        `Produce ${count} drafts. When the count is 2 or more, include at least one thread of 2 to 4 posts.`,
+        threads
+          ? `Produce ${count} drafts. Include at least one thread of 2 to 4 posts.`
+          : `Produce ${count} single posts. Do not write a thread. Each draft has one post.`,
         "Each post is at most 280 characters. Do not use banned words or phrases.",
         "Do not invent metrics, customers, or quotes.",
         "These drafts are not published. Do not say they have been posted.",

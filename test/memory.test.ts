@@ -23,7 +23,8 @@ function memoryServer(): { transport: McpTransport; calls: { name: string; args:
   const transport: McpTransport = {
     async callTool(name, args) {
       calls.push({ name, args });
-      if (name === "memory_skill_get") throw new Error("skill not found");
+      if (name === "memory_skill_get") throw new Error(`No active skill named '${String(args.name ?? "motifvox-voice")}'`);
+      if (name === "memory_session_open") return { session_id: "ses_open" };
       if (name === "memory_remember") {
         store.set(String(args.subject ?? ""), String(args.content));
         return { id: "mem_1" };

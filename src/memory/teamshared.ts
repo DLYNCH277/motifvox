@@ -52,6 +52,7 @@ interface BrandIndex {
 export class TeamSharedMemory implements MemoryAdapter {
   private readonly indexes = new Map<string, BrandIndex>();
   private remoteSessionId: string | undefined;
+  private checkedSessionId: string | undefined;
   private ready = false;
 
   constructor(
@@ -111,9 +112,10 @@ export class TeamSharedMemory implements MemoryAdapter {
     });
     const remoteSession = stringField(remote, ["session_id", "sessionId"]);
     if (remoteSession) this.remoteSessionId = remoteSession;
-    const remoteContext = stringField(remote, ["additional_context", "additionalContext"]) ?? "";
     const skills = await this.loadSkills(input.brandId);
-    const additionalContext = [remoteContext, skills.join("\n\n"), lines.join("\n")]
+    // context_prepare can return the org soul and notes from other work.
+    // Those must not enter a brand prompt. Only this brand's Motifvox records do.
+    const additionalContext = [skills.join("\n\n"), lines.join("\n")]
       .filter((part) => part.trim().length > 0)
       .join("\n\n")
       .slice(0, input.tokenBudget ?? 4000);
@@ -123,24 +125,34 @@ export class TeamSharedMemory implements MemoryAdapter {
   async commit(input: CommitInput): Promise<void> {
     await this.gate();
     assertBrandId(input.brandId);
-    if (!this.remoteSessionId) await this.openWorkingSession(input.summary);
+    await this.ensureUsableSession();
     const facts = (input.facts ?? []).map((fact) => ({
       content: fact.content,
       kind: fact.kind ?? "note",
       ...(fact.subject ? { subject: normalizeToken(fact.subject) } : {}),
       tags: (fact.tags ?? ["motifvox", `brand:${input.brandId}`]).map((tag) => normalizeToken(tag)),
     }));
-    await this.mcp.callTool("context_commit", {
-      summary: input.summary,
-      close: false,
-      ...(this.remoteSessionId ? { session_id: this.remoteSessionId } : {}),
-      ...(facts.length > 0 ? { facts } : {}),
-      ...this.scope(),
-    });
+    try {
+      await this.mcp.callTool("context_commit", {
+        summary: input.summary,
+        close: false,
+        ...(this.remoteSessionId ? { session_id: this.remoteSessionId } : {}),
+        ...(facts.length > 0 ? { facts } : {}),
+        ...this.scope(),
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new MotifvoxError(
+        "teamshared_commit",
+        `TeamShared could not commit the session. Records saved before this commit are still in TeamShared. ${detail}`,
+        { cause: error },
+      );
+    }
   }
 
   async remember(input: RememberInput): Promise<void> {
     await this.gate();
+    await this.ensureUsableSession();
     assertBrandId(input.brandId);
     const subject = input.subject ? normalizeToken(input.subject) : undefined;
     const tags = (input.tags ?? ["motifvox", `brand:${input.brandId}`]).map((tag) => normalizeToken(tag));
@@ -199,13 +211,20 @@ export class TeamSharedMemory implements MemoryAdapter {
     await this.rememberRecord(
       rulebook.brandId,
       latestSubject(rulebook.brandId),
-      `Motifvox voice rulebook ${rulebook.brandId} v${highest.version}`,
-      highest,
+      `Motifvox latest pointer ${rulebook.brandId}`,
+      { latestVersion: highest.version, brandId: rulebook.brandId },
       "preference",
     );
     await this.updateIndex(rulebook.brandId, (index) => {
       if (!index.rulebookVersions.includes(rulebook.version)) index.rulebookVersions.push(rulebook.version);
     });
+  }
+
+  /** Every version number ever stored, including merged and superseded rows. */
+  async storedRulebookVersions(brandId: string): Promise<number[]> {
+    await this.gate();
+    assertBrandId(brandId);
+    return this.knownRulebookVersions(brandId);
   }
 
   async getRulebook(brandId: string, version?: number): Promise<VoiceRulebook | null> {
@@ -221,13 +240,7 @@ export class TeamSharedMemory implements MemoryAdapter {
   async listRulebooks(brandId: string): Promise<VoiceRulebook[]> {
     await this.gate();
     assertBrandId(brandId);
-    const versions = new Set<number>();
-    const index = await this.readIndex(brandId, true);
-    for (const version of index.rulebookVersions) versions.add(version);
-    for (const value of await this.pullTagged(brandId, "rulebook")) {
-      const found = asRulebook(value, brandId);
-      if (found) versions.add(found.version);
-    }
+    const versions = new Set(await this.knownRulebookVersions(brandId));
     const books: VoiceRulebook[] = [];
     for (const version of [...versions].sort((a, b) => a - b)) {
       if (!Number.isSafeInteger(version) || version < 1) continue;
@@ -468,7 +481,7 @@ export class TeamSharedMemory implements MemoryAdapter {
       kind,
       subject,
       tags: ["motifvox", `brand:${brandId}`, subject.split(":")[1] ?? "record"],
-      content: `${title}\n${JSON.stringify(value)}`,
+      content: `subject: ${normalizeToken(subject)}\nkind: ${kind ?? "note"}\n${title}\n${JSON.stringify(value)}`,
     });
   }
 
@@ -494,7 +507,7 @@ export class TeamSharedMemory implements MemoryAdapter {
 
   /** Highest version that is actually stored, not whatever `:latest` happens to say. */
   private async highestRulebook(brandId: string, also?: VoiceRulebook): Promise<VoiceRulebook | null> {
-    const versions = new Set(await this.rulebookVersions(brandId));
+    const versions = new Set(await this.knownRulebookVersions(brandId));
     if (also) versions.add(also.version);
     let best: VoiceRulebook | null = also ?? null;
     for (const version of versions) {
@@ -504,21 +517,28 @@ export class TeamSharedMemory implements MemoryAdapter {
     return best;
   }
 
-  private async rulebookVersions(brandId: string): Promise<number[]> {
+  private async loadRulebookVersion(brandId: string, version: number): Promise<VoiceRulebook | null> {
+    const hit = await this.resolveHit(pickBest(await this.pullSubject(versionSubject(brandId, version), true)));
+    if (!hit) return null;
+    return asRulebook(parseStoredJson<unknown>(hit.content), brandId, version);
+  }
+
+  private async knownRulebookVersions(brandId: string): Promise<number[]> {
     const versions = new Set<number>();
     const index = await this.readIndex(brandId, true);
     for (const version of index.rulebookVersions) versions.add(version);
-    for (const value of await this.pullTagged(brandId, "rulebook")) {
-      const found = asRulebook(value, brandId);
+    const hits = await this.recallHits({
+      query: `motifvox rulebook ${brandId}`,
+      filters: { tags: ["motifvox", `brand:${brandId}`, "rulebook"] },
+      includeSuperseded: true,
+    });
+    for (const hit of hits) {
+      const fromSubject = versionFromSubject(hit.subject, brandId);
+      if (fromSubject) versions.add(fromSubject);
+      const found = asRulebook(parseStoredJson<unknown>(hit.content), brandId);
       if (found) versions.add(found.version);
     }
     return [...versions].filter((version) => Number.isSafeInteger(version) && version >= 1);
-  }
-
-  private async loadRulebookVersion(brandId: string, version: number): Promise<VoiceRulebook | null> {
-    const hit = pickBest(await this.pullSubject(versionSubject(brandId, version)));
-    if (!hit) return null;
-    return asRulebook(parseStoredJson<unknown>(hit.content), brandId, version);
   }
 
   private async pullTagged(brandId: string, kind: string): Promise<unknown[]> {
@@ -542,63 +562,122 @@ export class TeamSharedMemory implements MemoryAdapter {
     return parseStoredJson<T>(hit.content);
   }
 
-  private async pullSubject(subject: string): Promise<RecallHit[]> {
+  private async pullSubject(subject: string, includeSuperseded = false): Promise<RecallHit[]> {
     const wanted = normalizeToken(subject);
     const hits = await this.recallHits({
       query: wanted,
       filters: { subject: wanted },
+      includeSuperseded,
     });
     return hits.filter((hit) => hit.subject !== undefined && normalizeToken(hit.subject) === wanted);
   }
 
   /**
-   * memory_recall has no cursor, offset, or page. A large k returns the whole set.
-   * When the reply is exactly k rows, ask again with a larger k. `truncated: ["records"]`
-   * means the middleware shortened the body; context_retrieve(ref) is the full payload.
+   * memory_recall accepts at most 50 rows and does not page. A full page of 50
+   * is a warning, not a request for a larger k. Full record text comes from memory_get.
    */
-  private async recallHits(args: { query: string; filters: Record<string, unknown> }): Promise<RecallHit[]> {
+  private async recallHits(args: {
+    query: string;
+    filters: Record<string, unknown>;
+    includeSuperseded?: boolean;
+  }): Promise<RecallHit[]> {
     const filters = normalizeFilters(args.filters);
-    let k = RECALL_K;
-    for (;;) {
-      const result = await this.retrieveIfTruncated(
-        await this.mcp.callTool("memory_recall", {
-          query: args.query,
-          k,
-          detail: "full",
-          include_superseded: false,
-          filters,
-          ...(this.options.namespace ? { namespace: this.options.namespace } : {}),
-        }),
+    const result = await this.retrieveIfTruncated(
+      await this.mcp.callTool("memory_recall", {
+        query: args.query,
+        k: RECALL_K,
+        detail: "full",
+        include_superseded: args.includeSuperseded === true,
+        filters,
+        ...(this.options.namespace ? { namespace: this.options.namespace } : {}),
+      }),
+    );
+    if (isFilterRelaxed(result)) return [];
+    const raw = extractRecords(result);
+    if (raw.length === RECALL_K) {
+      console.warn(
+        "TeamShared recall returned 50 records, which is the maximum. Motifvox will also read the brand index. Some rows may be missing.",
       );
-      if (isFilterRelaxed(result)) return [];
-      const rawCount = extractRecords(result).length;
-      const hits = extractRecords(result).filter((hit) => keepRecallHit(hit, filters));
-      if (rawCount < k || k >= RECALL_K_MAX) {
-        if (rawCount >= k) {
-          console.warn(
-            `TeamShared recall returned ${rawCount} records, the requested cap of ${k}. The list may be incomplete.`,
-          );
-        }
-        return hits;
-      }
-      const next = Math.min(k * 2, RECALL_K_MAX);
-      console.warn(`TeamShared recall hit its cap of ${k} records. Asking again with k=${next}.`);
-      k = next;
     }
+    const hits = raw.filter((hit) => keepRecallHit(hit, filters, args.includeSuperseded === true));
+    return this.hydrate(hits);
   }
 
   private async retrieveIfTruncated(result: unknown): Promise<unknown> {
-    const record = jsonRecord(result);
-    const truncated = record?.truncated;
-    if (!Array.isArray(truncated) || !truncated.includes("records")) return result;
-    const ref = stringField(result, ["ref", "ccr_ref"]);
-    if (!ref) {
+    const ref = compressedRef(result);
+    if (!ref) return result;
+    const retrieved = await this.mcp.callTool("context_retrieve", { ref });
+    return unwrapRetrieved(retrieved);
+  }
+
+  /** Full text for rulebooks, drafts, listens, and the index. Recall content is capped. */
+  private async hydrate(hits: RecallHit[]): Promise<RecallHit[]> {
+    const ids = hits.map((hit) => hit.id).filter((id): id is string => Boolean(id));
+    if (ids.length === 0) return hits;
+    const loaded = await this.memoryGetByIds(ids);
+    const byId = new Map(loaded.flatMap((hit) => (hit.id ? [[hit.id, hit] as const] : [])));
+    return hits.map((hit) => {
+      const full = hit.id ? byId.get(hit.id) : undefined;
+      if (!full?.content) return hit;
+      return { ...hit, ...full, content: full.content };
+    });
+  }
+
+  private async memoryGetByIds(ids: string[]): Promise<RecallHit[]> {
+    const unique = [...new Set(ids)];
+    const found: RecallHit[] = [];
+    for (let index = 0; index < unique.length; index += MEMORY_GET_BATCH) {
+      const batch = unique.slice(index, index + MEMORY_GET_BATCH);
+      const result = await this.retrieveIfTruncated(await this.mcp.callTool("memory_get", { ids: batch }));
+      found.push(...extractRecords(result));
+    }
+    return found;
+  }
+
+  /** Follow merged and superseded rows to the memory that replaced them. */
+  private async resolveHit(hit: RecallHit | undefined): Promise<RecallHit | undefined> {
+    let current = hit;
+    const seen = new Set<string>();
+    for (let hop = 0; hop < 4 && current; hop += 1) {
+      if (!isInactive(current.rowStatus)) return current;
+      const nextId = current.supersededBy;
+      if (!nextId || seen.has(nextId)) return current;
+      seen.add(nextId);
+      const [loaded] = await this.memoryGetByIds([nextId]);
+      if (!loaded) return current;
+      current = loaded;
+    }
+    return current;
+  }
+
+  /**
+   * Open a session and commit once before any brand record is written.
+   * A mismatched agent fails here, not after the rulebook is already stored.
+   */
+  private async ensureUsableSession(): Promise<void> {
+    await this.openWorkingSession("Motifvox");
+    if (!this.remoteSessionId) {
+      throw new MotifvoxError("teamshared_session", "TeamShared did not open a session. Nothing was written.");
+    }
+    if (this.checkedSessionId === this.remoteSessionId) return;
+    try {
+      await this.mcp.callTool("context_commit", {
+        summary: "Motifvox checked that this session accepts writes. Nothing was posted.",
+        close: false,
+        session_id: this.remoteSessionId,
+        ...this.scope(),
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      this.remoteSessionId = undefined;
+      this.checkedSessionId = undefined;
       throw new MotifvoxError(
-        "teamshared_truncated",
-        "TeamShared shortened a recall and did not include a ref for the full records.",
+        "teamshared_session",
+        `TeamShared rejected the session before any brand record was written. ${detail}`,
+        { cause: error },
       );
     }
-    return this.mcp.callTool("context_retrieve", { ref });
+    this.checkedSessionId = this.remoteSessionId;
   }
 
   /** Open the working session before context_prepare and context_commit. */
@@ -740,11 +819,11 @@ function skillText(value: unknown): string | undefined {
 
 function isMissingSkill(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return /not found|unknown skill|no such skill|404/i.test(message);
+  return /not found|unknown skill|no such skill|no active skill named|404/i.test(message);
 }
 
-const RECALL_K = 500;
-const RECALL_K_MAX = 10_000;
+const RECALL_K = 50;
+const MEMORY_GET_BATCH = 25;
 const RECALL_FILTER_KEYS = new Set(["kind", "pillar", "subject", "tags", "since", "until"]);
 const BRAND_PILLARS = new Set(["semantic", "episodic"]);
 const BRAND_KINDS = new Set(["fact", "preference", "event", "note", "outreach"]);
@@ -757,6 +836,7 @@ interface RecallFilters {
 }
 
 interface RecallHit {
+  id?: string;
   subject?: string;
   content: string;
   tags: string[];
@@ -766,6 +846,41 @@ interface RecallHit {
   pillar?: string;
   kind?: string;
   supersededBy?: string;
+}
+
+function isInactive(status: string | undefined): boolean {
+  return status === "superseded" || status === "merged";
+}
+
+function versionFromSubject(subject: string | undefined, brandId: string): number | undefined {
+  if (!subject) return undefined;
+  const match = normalizeToken(subject).match(new RegExp(`^motifvox:rulebook:${brandId}:v(\\d+)$`));
+  if (!match?.[1]) return undefined;
+  const version = Number(match[1]);
+  return Number.isSafeInteger(version) && version >= 1 ? version : undefined;
+}
+
+function compressedRef(result: unknown): string | undefined {
+  const record = jsonRecord(result);
+  const meta = jsonRecord(record?._teamshared);
+  if (typeof meta?.ref === "string" && meta.ref.length > 0) return meta.ref;
+  const truncated = record?.truncated;
+  if (Array.isArray(truncated) && truncated.includes("records")) {
+    return stringField(result, ["ref", "ccr_ref"]);
+  }
+  return undefined;
+}
+
+function unwrapRetrieved(retrieved: unknown): unknown {
+  const record = jsonRecord(retrieved);
+  if (!record || typeof record.content !== "string") return retrieved;
+  const trimmed = record.content.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return retrieved;
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    return retrieved;
+  }
 }
 
 function normalizeToken(value: string): string {
@@ -801,6 +916,8 @@ function extractRecords(result: unknown): RecallHit[] {
     const tags = Array.isArray(row.tags) ? row.tags.filter((tag): tag is string => typeof tag === "string") : [];
     return [
       {
+        ...(typeof row.id === "string" ? { id: row.id } : {}),
+        ...(typeof row.memory_id === "string" && typeof row.id !== "string" ? { id: row.memory_id } : {}),
         ...(typeof row.subject === "string" ? { subject: row.subject } : {}),
         content: row.content,
         tags,
@@ -819,8 +936,8 @@ function isFilterRelaxed(result: unknown): boolean {
   return record?.filter_relaxed === true;
 }
 
-function keepRecallHit(hit: RecallHit, filters: RecallFilters): boolean {
-  if (hit.rowStatus === "superseded") return false;
+function keepRecallHit(hit: RecallHit, filters: RecallFilters, includeSuperseded = false): boolean {
+  if (!includeSuperseded && isInactive(hit.rowStatus)) return false;
   if (hit.pillar && !BRAND_PILLARS.has(hit.pillar)) return false;
   if (hit.kind && !BRAND_KINDS.has(hit.kind)) return false;
   if (filters.subject && (hit.subject === undefined || normalizeToken(hit.subject) !== filters.subject)) return false;
@@ -855,8 +972,8 @@ function encodedBrand(subject: string | undefined): string | undefined {
 function pickBest(hits: RecallHit[]): RecallHit | undefined {
   return hits.reduce<RecallHit | undefined>((best, hit) => {
     if (!best) return hit;
-    const leftActive = hit.rowStatus === "superseded" ? 0 : 1;
-    const rightActive = best.rowStatus === "superseded" ? 0 : 1;
+    const leftActive = isInactive(hit.rowStatus) ? 0 : 1;
+    const rightActive = isInactive(best.rowStatus) ? 0 : 1;
     if (leftActive !== rightActive) return leftActive > rightActive ? hit : best;
     const leftTime = hit.createdAt ?? "";
     const rightTime = best.createdAt ?? "";

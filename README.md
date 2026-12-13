@@ -107,7 +107,7 @@ Copy `.env.example`. Blank values are ignored. Do not commit `.env`.
 | `MOTIFVOX_NAMESPACE` | no | TeamShared container, for example `project:motifvox` |
 | `MOTIFVOX_GITHUB` | no | `owner/repo` tag on memories |
 | `MOTIFVOX_REPO` | no | Workspace slug tag |
-| `MOTIFVOX_AGENT` | no | Agent label. Default `motifvox` |
+| `MOTIFVOX_AGENT` | no | Leave unset. The API key's agent owns the session. Setting a different name is rejected |
 | `MOTIFVOX_WORK_PARENT_ID` | no | When set, approve also opens a TeamShared `external_send` gate. The gate does not post |
 
 `motifvox doctor` prints `set` or `missing` and does not echo secret values.
@@ -133,7 +133,9 @@ TeamShared is the source of truth. Motifvox does not keep a SQLite database. Eac
 
 A recall hit is kept only when the subject, brand tag, and kind belong to the brand that was asked for. `filter_relaxed: true` means the filter matched nothing, so the whole reply is ignored. Work items and working-memory turns are ignored. Motifvox does not ask for `scope: ["all"]`.
 
-`memory_recall` has no cursor or offset. Every list asks for 500 rows. If that many come back, Motifvox asks again with a larger `k` and warns. `truncated: ["records"]` means the body was shortened for size. The full body is loaded with `context_retrieve(ref)`. That is not another page.
+`memory_recall` has no cursor or offset, and `k` cannot be more than 50. Lists ask for 50. A full page of 50 is a warning, and Motifvox also reads the brand index. Recall text is shortened. A compressed reply carries `_teamshared.ref`. `context_retrieve` returns that payload as a JSON string, and `memory_get` (at most 25 ids at a time) returns the full record. `:latest` stores a small pointer, not a second copy of the rulebook, because identical content is merged across subjects. Motifvox counts merged and superseded versions so it does not reuse a version number.
+
+`context_prepare` can return the org's soul and other notes. Those are not put in a brand prompt. Drafts are single posts unless you pass `--threads`. Page text is decoded, including numeric HTML entities, before it is stored.
 
 Rulebook versions are separate subjects. `:latest` is written from the highest version that is actually stored, so a failed follow-up write cannot hide a newer version behind an older pointer. Listings also read the brand index. The MCP client only calls the tools in the table above, and it refuses a tool whose name would send or post. X, the model, and TeamShared calls time out. Scraped page text and X excerpts go in a delimited untrusted block of the user message. A missing signup, lead, or like stays "not recorded" in the angle totals. An X body with no `data` array is an error, not zero posts.
 

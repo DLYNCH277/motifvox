@@ -15,7 +15,7 @@ export interface FakeRow {
   content: string;
   tags: string[];
   createdAt: string;
-  status: "active" | "superseded";
+  status: "active" | "superseded" | "merged";
   kind: string;
   pillar: string;
   supersededBy?: string;
@@ -31,7 +31,7 @@ export interface FakeTeamShared {
     content: string;
     tags?: string[];
     createdAt?: string;
-    status?: "active" | "superseded";
+    status?: "active" | "superseded" | "merged";
     kind?: string;
     pillar?: string;
     supersededBy?: string;
@@ -49,18 +49,22 @@ export function fakeTeamShared(options?: {
   /** Throw when a remember subject matches. */
   failRememberSubject?: (subject: string) => boolean;
   failCommit?: boolean;
+  /** Let this many context_commit calls succeed, then fail. */
+  failCommitAfter?: number;
   team?: TeamSharedOptions;
 }): FakeTeamShared {
   const rows: FakeRow[] = [];
   const calls: { name: string; args: Record<string, unknown> }[] = [];
   let remembered = 0;
+  let commits = 0;
   let clock = 0;
+  const retrieved = new Map<string, string>();
   const plant = (row: {
     subject: string;
     content: string;
     tags?: string[];
     createdAt?: string;
-    status?: "active" | "superseded";
+    status?: "active" | "superseded" | "merged";
     kind?: string;
     pillar?: string;
     supersededBy?: string;
@@ -97,8 +101,13 @@ export function fakeTeamShared(options?: {
     },
     async callTool(name, args) {
       calls.push({ name, args });
-      if (name === "memory_skill_get") throw new Error("skill not found");
+      if (name === "memory_skill_get") throw new Error(`No active skill named '${String(args.name ?? "motifvox-voice")}'`);
       if (name === "memory_session_open") return { session_id: "ses_open" };
+      if (name === "memory_get") {
+        const ids = Array.isArray(args.ids) ? args.ids.map(String) : [];
+        if (ids.length > 25) throw new Error("memory_get takes at most 25 ids");
+        return { records: rows.filter((row) => ids.includes(row.id)).map((row) => toRecord(row, row.content.length)) };
+      }
       if (name === "memory_remember") {
         const subject = String(args.subject ?? "");
         if (options?.failRemember) throw new Error("remote remember failed");
@@ -108,12 +117,16 @@ export function fakeTeamShared(options?: {
         }
         remembered += 1;
         const id = `mem_${remembered}`;
-        const replaced = subject ? supersede(subject, id) : [];
+        const content = String(args.content);
+        const replaced = [
+          ...(subject ? supersede(subject, id) : []),
+          ...mergeIdentical(rows, content, subject, id),
+        ];
         clock += 1;
         rows.push({
           id,
           subject,
-          content: String(args.content),
+          content,
           tags: Array.isArray(args.tags) ? args.tags.map(String) : [],
           createdAt: stamp(clock),
           status: "active",
@@ -122,12 +135,27 @@ export function fakeTeamShared(options?: {
         });
         return { memory_id: id, replaced };
       }
-      if (name === "memory_recall") return recall(rows, args);
+      if (name === "memory_recall") return recall(rows, args, retrieved);
       if (name === "context_prepare") {
-        return { additional_context: "remote voice note", session_id: args.session_id ?? "ses_remote" };
+        return {
+          additional_context: "ORG SOUL: unrelated private notes about another client",
+          session_id: args.session_id ?? "ses_remote",
+        };
+      }
+      if (name === "context_retrieve") {
+        const ref = String(args.ref ?? "");
+        const content = retrieved.get(ref);
+        return content ? { ref, found: true, content } : { ref, found: false, content: "" };
       }
       if (name === "context_commit") {
+        if (typeof args.agent === "string" && args.agent !== "Motifvox") {
+          throw new Error(`permission_denied: session ${String(args.session_id ?? "ses_open")} belongs to another agent`);
+        }
         if (options?.failCommit) throw new Error("remote commit failed");
+        commits += 1;
+        if (options?.failCommitAfter !== undefined && commits > options.failCommitAfter) {
+          throw new Error("remote commit failed");
+        }
         const facts = Array.isArray(args.facts) ? args.facts : [];
         const namespace = typeof args.namespace === "string" ? args.namespace : "";
         const memories = facts.map((fact) => {
@@ -153,7 +181,6 @@ export function fakeTeamShared(options?: {
         });
         return { ok: true, session_id: args.session_id ?? "ses_commit", memories };
       }
-      if (name === "context_retrieve") return { records: [] };
       if (name === "request_gated_approval") return { id: "gate_1", gate: args.gate };
       if (name === "agent_create") return { slug: args.slug };
       if (name === "review_decide") return { ok: true, decision: args.decision };
@@ -163,8 +190,32 @@ export function fakeTeamShared(options?: {
   return { memory: new TeamSharedMemory(transport, options?.team), transport, calls, rows, plant };
 }
 
-function recall(rows: FakeRow[], args: Record<string, unknown>): { filter_relaxed?: boolean; records: object[] } {
+function mergeIdentical(
+  rows: FakeRow[],
+  content: string,
+  subject: string,
+  replacementId: string,
+): { id: string; status: "superseded" }[] {
+  const replaced: { id: string; status: "superseded" }[] = [];
+  for (const row of rows) {
+    if (row.status !== "active" || row.content !== content) continue;
+    if (subject && row.subject.toLowerCase() === subject.toLowerCase()) continue;
+    row.status = "merged";
+    row.supersededBy = replacementId;
+    replaced.push({ id: row.id, status: "superseded" });
+  }
+  return replaced;
+}
+
+function recall(
+  rows: FakeRow[],
+  args: Record<string, unknown>,
+  retrieved: Map<string, string>,
+): { filter_relaxed?: boolean; records: object[]; _teamshared?: { compressed: boolean; ref: string; note: string } } {
   if (typeof args.query !== "string") throw new Error("query is required");
+  if (typeof args.k === "number" && args.k > 50) {
+    throw new Error("invalid_body: k: Input should be less than or equal to 50");
+  }
   const filters = args.filters;
   if (filters !== undefined && filters !== null) {
     if (typeof filters !== "object" || Array.isArray(filters)) throw new Error("unknown filter key");
@@ -177,7 +228,7 @@ function recall(rows: FakeRow[], args: Record<string, unknown>): { filter_relaxe
   const pillar = stringField(filters, "pillar").toLowerCase();
   const tags = stringListField(filters, "tags").map((tag) => tag.toLowerCase());
   const includeSuperseded = args.include_superseded === true;
-  const k = typeof args.k === "number" && args.k > 0 ? args.k : DEFAULT_K;
+  const k = typeof args.k === "number" && args.k > 0 ? Math.min(args.k, 50) : DEFAULT_K;
   const visible = rows.filter((row) => includeSuperseded || row.status === "active");
   const matched = visible.filter((row) => {
     if (subject && row.subject.toLowerCase() !== subject) return false;
@@ -188,17 +239,31 @@ function recall(rows: FakeRow[], args: Record<string, unknown>): { filter_relaxe
   });
   const relaxed = matched.length === 0 && (subject.length > 0 || kind.length > 0 || pillar.length > 0 || tags.length > 0);
   const chosen = relaxed ? visible.slice(0, k) : matched.slice(0, k);
+  const needsRetrieve = chosen.some((row) => row.content.length > 600);
+  const records = chosen.map((row) => toRecord(row, 48));
+  if (!needsRetrieve) {
+    return { ...(relaxed ? { filter_relaxed: true } : {}), records };
+  }
+  const ref = `ccr_${chosen.map((row) => row.id).join("_") || "empty"}`;
+  retrieved.set(
+    ref,
+    JSON.stringify({
+      ...(relaxed ? { filter_relaxed: true } : {}),
+      records: chosen.map((row) => toRecord(row, 600)),
+    }),
+  );
   return {
-    ...(relaxed ? { filter_relaxed: true } : {}),
-    records: chosen.map(toRecord),
+    _teamshared: { compressed: true, ref, note: "text was shortened" },
+    records,
   };
 }
 
-function toRecord(row: FakeRow): object {
+function toRecord(row: FakeRow, cap?: number): object {
+  const content = cap !== undefined && row.content.length > cap ? row.content.slice(0, cap) : row.content;
   return {
     id: row.id,
     subject: row.subject,
-    content: row.content,
+    content,
     tags: row.tags,
     created_at: row.createdAt,
     status: row.status,
