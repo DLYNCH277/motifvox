@@ -1,3 +1,4 @@
+import { MotifvoxError } from "../errors.js";
 import type { McpTransport } from "../memory/mcp.js";
 import { jsonRecord } from "../text.js";
 import {
@@ -42,59 +43,43 @@ export async function installMotifvox(mcp: McpTransport, options: InstallOptions
   const cron = options.cron ?? DEFAULT_CRON;
   const timezone = options.timezone ?? DEFAULT_TIMEZONE;
   const routineEnabled = options.routine === true;
+  const created: string[] = [];
   const lines: string[] = [];
   lines.push(options.apply ? "Applying Motifvox to this TeamShared org." : "Dry run. Nothing will be written. Re-run with --apply to install.");
-  lines.push(`Agent: ${AGENT_DISPLAY_NAME} (${AGENT_SLUG}). Model ${model}. Spend cap $${budgetUsd} per ${DEFAULT_BUDGET_PERIOD}.`);
+  lines.push(`Agent: ${AGENT_DISPLAY_NAME} (${AGENT_SLUG}). Model ${model}.`);
   lines.push(`Tools: ${TOOL_PATTERNS.join(", ")}.`);
   lines.push("Not granted: github_*, mailbox_send, memory_forget, shell, or any tool that posts outside TeamShared.");
+  lines.push(
+    `Spend cap $${budgetUsd} per ${DEFAULT_BUDGET_PERIOD} is set with agent_update after the agent exists. The import spec cannot carry the cap.`,
+  );
+
+  const spec = agentSpec({ model });
+  const validation = await callTeamShared(mcp, "agent_import", { spec, apply: false }, created);
+  lines.push(`TeamShared checked the agent spec: ${validationSummary(validation)}`);
+  lines.push(modelNote(validation, model));
 
   const existing = await readAgent(mcp);
   lines.push(existing ? "Agent record: update the fields that differ." : "Agent record: create it.");
 
+  const skillPlans: { skill: (typeof SKILLS)[number]; current: { body: string; version?: number } | null }[] = [];
   for (const skill of SKILLS) {
     const current = await readBody(mcp, "memory_skill_get", skill.name);
-    if (current?.body === skill.body) {
-      lines.push(`Skill ${skill.name}: unchanged (version ${current.version ?? "?"}).`);
-      continue;
-    }
-    lines.push(`Skill ${skill.name}: ${current ? "new version" : "create"}.`);
-    if (options.apply) {
-      await mcp.callTool("memory_skill_set", {
-        name: skill.name,
-        body_md: skill.body,
-        description: skill.description,
-        tags: ["motifvox"],
-        ...(current?.version !== undefined ? { expected_version: current.version } : {}),
-      });
-    }
+    skillPlans.push({ skill, current });
+    lines.push(
+      current?.body === skill.body
+        ? `Skill ${skill.name}: unchanged (version ${current.version ?? "?"}).`
+        : `Skill ${skill.name}: ${current ? "new version" : "create"}.`,
+    );
   }
 
   for (const playbook of PLAYBOOK_DOCS) {
     const current = await readBody(mcp, "memory_playbook_get", playbook.name);
     const recipe = JSON.stringify({ skills: [...playbook.skills] });
-    if (current?.body === recipe) {
-      lines.push(`Playbook ${playbook.name}: unchanged.`);
-      continue;
-    }
-    lines.push(`Playbook ${playbook.name}: ${current ? "new version" : "create"}. Launch run will show it on the Playbooks page.`);
-    if (options.apply) {
-      await mcp.callTool("memory_playbook_set", {
-        name: playbook.name,
-        description: playbook.description,
-        steps_md: playbook.steps,
-        tool_recipe: { skills: [...playbook.skills] },
-        tags: ["motifvox"],
-        ...(current?.version !== undefined ? { expected_version: current.version } : {}),
-      });
-    }
-  }
-
-  const spec = agentSpec({ model, budgetUsd, budgetPeriod: DEFAULT_BUDGET_PERIOD });
-  lines.push(options.apply ? "Agent spec: apply." : "Agent spec: would send to agent_import.");
-  if (options.apply) {
-    await mcp.callTool("agent_import", { spec, apply: true });
-  } else {
-    await mcp.callTool("agent_import", { spec, apply: false });
+    lines.push(
+      current?.body === recipe
+        ? `Playbook ${playbook.name}: unchanged.`
+        : `Playbook ${playbook.name}: ${current ? "new version" : "create"}. Launch run will show it on the Playbooks page.`,
+    );
   }
 
   lines.push(
@@ -102,25 +87,80 @@ export async function installMotifvox(mcp: McpTransport, options: InstallOptions
       ? `Weekly routine ${ROUTINE_NAME}: enable (${cron} ${timezone}).`
       : `Weekly routine ${ROUTINE_NAME}: leave off (${cron} ${timezone}). Turn it on with motifvox install --apply --routine.`,
   );
-  if (options.apply) {
-    await mcp.callTool("agent_routine_set", {
-      agent_slug: AGENT_SLUG,
-      name: ROUTINE_NAME,
-      cron,
-      timezone,
-      enabled: routineEnabled,
-      prompt: "Run the motifvox-weekly-drafts playbook. Draft posts for approval. Do not post them.",
-    });
+  lines.push(await vaultReport(mcp));
+  lines.push("A $0 spend cap blocks every run. This install uses a cap above zero.");
+  if (!options.apply) return { text: lines.join("\n"), applied: false };
+
+  try {
+    await callTeamShared(mcp, "agent_import", { spec, apply: true }, created);
+    created.push("agent Motifvox");
+    await callTeamShared(
+      mcp,
+      "agent_update",
+      { slug: AGENT_SLUG, budget_usd: budgetUsd, budget_period: DEFAULT_BUDGET_PERIOD },
+      created,
+    );
+    created.push(`spend cap $${budgetUsd}/${DEFAULT_BUDGET_PERIOD}`);
+
+    for (const plan of skillPlans) {
+      if (plan.current?.body === plan.skill.body) continue;
+      await callTeamShared(
+        mcp,
+        "memory_skill_set",
+        {
+          name: plan.skill.name,
+          body_md: plan.skill.body,
+          description: plan.skill.description,
+          tags: ["motifvox"],
+          ...(plan.current?.version !== undefined ? { expected_version: plan.current.version } : {}),
+        },
+        created,
+      );
+      created.push(`skill ${plan.skill.name}`);
+    }
+
+    for (const playbook of PLAYBOOK_DOCS) {
+      const current = await readBody(mcp, "memory_playbook_get", playbook.name);
+      const recipe = JSON.stringify({ skills: [...playbook.skills] });
+      if (current?.body === recipe) continue;
+      await callTeamShared(
+        mcp,
+        "memory_playbook_set",
+        {
+          name: playbook.name,
+          description: playbook.description,
+          steps_md: playbook.steps,
+          tool_recipe: { skills: [...playbook.skills] },
+          tags: ["motifvox"],
+          ...(current?.version !== undefined ? { expected_version: current.version } : {}),
+        },
+        created,
+      );
+      created.push(`playbook ${playbook.name}`);
+    }
+
+    await callTeamShared(
+      mcp,
+      "agent_routine_set",
+      {
+        agent_slug: AGENT_SLUG,
+        name: ROUTINE_NAME,
+        cron,
+        timezone,
+        enabled: routineEnabled,
+        prompt: "Run the motifvox-weekly-drafts playbook. Draft posts for approval. Do not post them.",
+      },
+      created,
+    );
+    created.push(routineEnabled ? "weekly routine enabled" : "weekly routine saved and left off");
+  } catch (error) {
+    if (error instanceof MotifvoxError && error.code === "teamshared_rejected") throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    throw partialFailure(message, created);
   }
 
-  const vault = await vaultHasXToken(mcp);
-  lines.push(
-    vault
-      ? "Vault: X_BEARER_TOKEN is present. Listening can run after it is granted to the Motifvox agent."
-      : "Vault: no X_BEARER_TOKEN found. Listening stays unavailable until an admin adds it under Settings > Security > Vault and grants it to the Motifvox agent.",
-  );
-  lines.push("A $0 spend cap blocks every run. This install uses a cap above zero.");
-  return { text: lines.join("\n"), applied: options.apply };
+  lines.push("Install finished. Nothing was posted.");
+  return { text: lines.join("\n"), applied: true };
 }
 
 /** Pause the agent and disable the routine. Skills, playbooks, memories, and Work items stay. */
@@ -132,27 +172,125 @@ export async function uninstallMotifvox(mcp: McpTransport, apply: boolean): Prom
     "Cannot delete from here: skills, playbooks, memories, Work items, and Vault secrets. They remain until an admin removes them in TeamShared.",
   ];
   if (apply) {
-    await mcp.callTool("agent_routine_set", {
-      agent_slug: AGENT_SLUG,
-      name: ROUTINE_NAME,
-      cron: DEFAULT_CRON,
-      timezone: DEFAULT_TIMEZONE,
-      enabled: false,
-      prompt: "Run the motifvox-weekly-drafts playbook. Draft posts for approval. Do not post them.",
-    });
-    await mcp.callTool("agent_update", { slug: AGENT_SLUG, status: "paused" });
+    const created = ["routine schedule", "agent record"];
+    await callTeamShared(
+      mcp,
+      "agent_routine_set",
+      {
+        agent_slug: AGENT_SLUG,
+        name: ROUTINE_NAME,
+        cron: DEFAULT_CRON,
+        timezone: DEFAULT_TIMEZONE,
+        enabled: false,
+        prompt: "Run the motifvox-weekly-drafts playbook. Draft posts for approval. Do not post them.",
+      },
+      created,
+    );
+    await callTeamShared(mcp, "agent_update", { slug: AGENT_SLUG, status: "paused" }, created);
   }
   return { text: lines.join("\n"), applied: apply };
 }
 
-async function readAgent(mcp: McpTransport): Promise<boolean> {
+async function callTeamShared(
+  mcp: McpTransport,
+  name: string,
+  args: Record<string, unknown>,
+  created: string[],
+): Promise<unknown> {
+  let result: unknown;
   try {
-    const result = await mcp.callTool("agent_get", { slug: AGENT_SLUG });
-    const record = jsonRecord(result);
-    return Boolean(record && (record.slug || record.display_name || record.agent));
-  } catch {
-    return false;
+    result = await mcp.callTool(name, args);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (isMissingRecord(message) && (name === "memory_skill_get" || name === "memory_playbook_get" || name === "agent_get")) {
+      return null;
+    }
+    throw partialFailure(message, created);
   }
+  const record = jsonRecord(result);
+  const missingReply =
+    (name === "memory_skill_get" || name === "memory_playbook_get") &&
+    isMissingRecord(JSON.stringify(result)) &&
+    !record?.body_md &&
+    !record?.body &&
+    !record?.tool_recipe &&
+    !record?.steps_md;
+  if (missingReply) return null;
+  const failure = teamSharedFailure(result);
+  if (failure) throw partialFailure(failure, created);
+  return result;
+}
+
+/** A TeamShared tool reply that means the call did not succeed. */
+export function teamSharedFailure(result: unknown): string | null {
+  const record = jsonRecord(result);
+  if (!record) return null;
+  const status = typeof record.status === "string" ? record.status.toLowerCase() : "";
+  const errorField = record.error;
+  const nested = jsonRecord(errorField);
+  const code = typeof record.code === "string" ? record.code : nested && typeof nested.code === "string" ? nested.code : "";
+  const failed =
+    record.ok === false ||
+    record.isError === true ||
+    status === "invalid_spec" ||
+    status === "error" ||
+    status === "conflict" ||
+    code === "invalid_spec" ||
+    errorField !== undefined;
+  if (!failed) return null;
+  const messages = errorMessages(record);
+  return messages.join(" ") || "TeamShared rejected the request.";
+}
+
+function errorMessages(record: Record<string, unknown>): string[] {
+  const messages: string[] = [];
+  const push = (value: unknown) => {
+    if (typeof value === "string" && value.trim()) messages.push(value.trim());
+  };
+  push(record.message);
+  if (Array.isArray(record.errors)) for (const item of record.errors) push(item);
+  const nested = jsonRecord(record.error);
+  if (typeof record.error === "string") push(record.error);
+  if (nested) {
+    push(nested.message);
+    if (Array.isArray(nested.errors)) for (const item of nested.errors) push(item);
+  }
+  return messages;
+}
+
+function partialFailure(message: string, created: string[]): MotifvoxError {
+  const done = created.length > 0 ? `Already created: ${created.join("; ")}.` : "Nothing was written.";
+  return new MotifvoxError(
+    "teamshared_rejected",
+    `TeamShared said: ${message} ${done} If something was created, run motifvox uninstall --apply to pause the agent and turn the routine off.`,
+  );
+}
+
+function validationSummary(result: unknown): string {
+  const record = jsonRecord(result);
+  if (!record) return "accepted.";
+  if (Array.isArray(record.changes) && record.changes.length > 0) {
+    return `accepted. Planned changes: ${record.changes.map(String).join(", ")}.`;
+  }
+  if (typeof record.message === "string" && record.message.trim()) return record.message.trim();
+  return "accepted.";
+}
+
+function modelNote(result: unknown, model: string): string {
+  const text = JSON.stringify(result ?? "");
+  if (!text.toLowerCase().includes(model.toLowerCase())) {
+    return `Model ${model}: this check did not say whether TeamShared accepts it.`;
+  }
+  if (/reject|unknown model|invalid model|unsupported/i.test(text)) {
+    return `Model ${model}: TeamShared's reply mentions it and looks like a rejection.`;
+  }
+  return `Model ${model}: TeamShared's reply mentions it and did not reject it.`;
+}
+
+async function readAgent(mcp: McpTransport): Promise<boolean> {
+  const result = await callTeamShared(mcp, "agent_get", { slug: AGENT_SLUG }, []);
+  const record = jsonRecord(result);
+  return Boolean(record && (record.slug || record.display_name || record.agent));
 }
 
 async function readBody(
@@ -160,29 +298,61 @@ async function readBody(
   tool: "memory_skill_get" | "memory_playbook_get",
   name: string,
 ): Promise<{ body: string; version?: number } | null> {
+  const result = await callTeamShared(mcp, tool, { name }, []);
+  const record = jsonRecord(result);
+  if (!record) return null;
+  const body =
+    stringField(record, ["body_md", "body", "steps_md"]) ??
+    (record.tool_recipe ? JSON.stringify(record.tool_recipe) : undefined);
+  if (!body) return null;
+  const version = typeof record.version === "number" ? record.version : undefined;
+  return { body, ...(version !== undefined ? { version } : {}) };
+}
+
+async function vaultReport(mcp: McpTransport): Promise<string> {
+  const agent = await secretNames(mcp, "agent");
+  const org = await secretNames(mcp, "org");
+  const lines = [
+    agent.found ? "Found X_BEARER_TOKEN in the agent vault." : agent.error ? `Could not check the agent vault: ${agent.error}` : "X_BEARER_TOKEN is not in the agent vault.",
+    org.found ? "Found X_BEARER_TOKEN in the org vault." : org.error ? `Could not check the org vault: ${org.error}` : "X_BEARER_TOKEN is not in the org vault.",
+    "Only secret names were checked. Values were not read.",
+  ];
+  if (!agent.found && !org.found) {
+    lines.push("Listening stays unavailable until an admin adds X_BEARER_TOKEN under Settings > Security > Vault and grants it to the Motifvox agent.");
+  }
+  return lines.join(" ");
+}
+
+async function secretNames(
+  mcp: McpTransport,
+  kind: "agent" | "org",
+): Promise<{ found: boolean; error?: string }> {
   try {
-    const result = await mcp.callTool(tool, { name });
-    const record = jsonRecord(result);
-    if (!record) return null;
-    const body =
-      stringField(record, ["body_md", "body", "steps_md"]) ??
-      (record.tool_recipe ? JSON.stringify(record.tool_recipe) : undefined);
-    if (!body) return null;
-    const version = typeof record.version === "number" ? record.version : undefined;
-    return { body, ...(version !== undefined ? { version } : {}) };
+    const result = await mcp.callTool("secret_list", { kind });
+    const failure = teamSharedFailure(result);
+    if (failure) return { found: false, error: failure };
+    return { found: collectNames(result).some((name) => name === "X_BEARER_TOKEN") };
   } catch (error) {
-    if (isMissing(error)) return null;
-    throw error;
+    return { found: false, error: error instanceof Error ? error.message : String(error) };
   }
 }
 
-async function vaultHasXToken(mcp: McpTransport): Promise<boolean> {
-  try {
-    const result = await mcp.callTool("secret_list", { kind: "agent" });
-    return JSON.stringify(result).includes("X_BEARER_TOKEN");
-  } catch {
-    return false;
-  }
+function collectNames(value: unknown): string[] {
+  const names: string[] = [];
+  const visit = (item: unknown): void => {
+    if (!item || typeof item !== "object") return;
+    if (Array.isArray(item)) {
+      item.forEach(visit);
+      return;
+    }
+    const record = item as Record<string, unknown>;
+    if (typeof record.name === "string") names.push(record.name);
+    for (const child of Object.values(record)) {
+      if (child && typeof child === "object") visit(child);
+    }
+  };
+  visit(value);
+  return names;
 }
 
 function stringField(record: Record<string, unknown>, keys: string[]): string | undefined {
@@ -193,7 +363,6 @@ function stringField(record: Record<string, unknown>, keys: string[]): string | 
   return undefined;
 }
 
-function isMissing(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return /not found|unknown|no active|404/i.test(message);
+function isMissingRecord(message: string): boolean {
+  return /not found|no active skill named|no active playbook|unknown skill|unknown playbook|404/i.test(message);
 }

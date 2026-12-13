@@ -63,9 +63,15 @@ describe("TeamShared installer", () => {
     expect(server.calls.some((call) => call.name === "agent_import" && call.args.apply === true)).toBe(false);
     expect(server.calls.some((call) => call.name === "agent_import" && call.args.apply === false)).toBe(true);
     const spec = String(server.calls.find((call) => call.name === "agent_import")?.args.spec);
+    expect(spec).toContain('"version": 1');
+    expect(spec).not.toContain("budget_usd");
+    expect(spec).not.toContain("budget_period");
     expect(spec).not.toContain("github_");
     expect(spec).not.toContain("mailbox_send");
     expect(spec).not.toContain("memory_forget");
+    expect(result.text).toMatch(/did not say whether TeamShared accepts it/);
+    const names = server.calls.map((call) => call.name);
+    expect(names.indexOf("agent_import")).toBeLessThan(names.indexOf("memory_skill_get"));
   });
 
   it("applies once and skips unchanged skills on the next run", async () => {
@@ -74,6 +80,15 @@ describe("TeamShared installer", () => {
     const writes = server.calls.filter((call) => call.name === "memory_skill_set");
     expect(writes).toHaveLength(SKILLS.length);
     expect(server.calls.some((call) => call.name === "agent_import" && call.args.apply === true)).toBe(true);
+    const applyNames = server.calls.map((call) =>
+      call.name === "agent_import" ? `agent_import:${String(call.args.apply)}` : call.name,
+    );
+    const created = applyNames.indexOf("agent_import:true");
+    const budget = server.calls.findIndex((call) => call.name === "agent_update" && call.args.budget_usd === "5");
+    const skillWrite = applyNames.indexOf("memory_skill_set");
+    expect(applyNames.indexOf("agent_import:false")).toBeLessThan(created);
+    expect(created).toBeLessThan(budget);
+    expect(budget).toBeLessThan(skillWrite);
     const routine = server.calls.find((call) => call.name === "agent_routine_set");
     expect(routine?.args.enabled).toBe(true);
     server.calls.length = 0;
@@ -134,5 +149,78 @@ describe("TeamShared installer", () => {
     });
     expect(code).toBe(0);
     expect(stdout.join("")).toMatch(/Dry run/);
+  });
+
+  it("fails the dry run when TeamShared rejects the spec", async () => {
+    const calls: { name: string }[] = [];
+    const transport: McpTransport = {
+      async callTool(name) {
+        calls.push({ name });
+        if (name === "agent_import") {
+          return {
+            status: "invalid_spec",
+            errors: ["unknown field(s): budget_period, budget_usd", "version must be 1"],
+          };
+        }
+        return { ok: true };
+      },
+    };
+    const stderr: string[] = [];
+    const code = await runCli(["install"], {
+      env: { TEAMSHARED_MCP_URL: "https://mcp.example.test/mcp", TEAMSHARED_API_KEY: "tsk_test" },
+      transport,
+      stdout: () => undefined,
+      stderr: (chunk) => stderr.push(chunk),
+    });
+    expect(code).toBe(1);
+    const text = stderr.join("");
+    expect(text).toMatch(/unknown field\(s\): budget_period, budget_usd/);
+    expect(text).toMatch(/version must be 1/);
+    expect(text).toMatch(/Nothing was written/);
+    expect(calls.some((call) => call.name === "memory_skill_set")).toBe(false);
+  });
+
+  it("reports a partial apply and how to undo it", async () => {
+    const server = installServer();
+    const original = server.transport.callTool.bind(server.transport);
+    let skillWrites = 0;
+    server.transport.callTool = async (name, args) => {
+      if (name === "memory_skill_set") {
+        skillWrites += 1;
+        if (skillWrites === 2) throw new Error("skill store full");
+      }
+      return original(name, args);
+    };
+    await expect(installMotifvox(server.transport, { apply: true })).rejects.toThrow(
+      /skill store full[\s\S]*agent Motifvox[\s\S]*motifvox uninstall --apply/,
+    );
+  });
+
+  it("checks the agent vault and the org vault without reading secret values", async () => {
+    const server = installServer();
+    const original = server.transport.callTool.bind(server.transport);
+    server.transport.callTool = async (name, args) => {
+      if (name === "secret_list" && args.kind === "org") {
+        return { secrets: [{ name: "X_BEARER_TOKEN", fingerprint: "hidden-value" }] };
+      }
+      if (name === "secret_list") return { secrets: [{ name: "OTHER_SECRET", fingerprint: "also-hidden" }] };
+      return original(name, args);
+    };
+    const result = await installMotifvox(server.transport, { apply: false });
+    expect(result.text).toMatch(/not in the agent vault/i);
+    expect(result.text).toMatch(/org vault/);
+    expect(result.text).not.toContain("hidden-value");
+    expect(result.text).not.toContain("also-hidden");
+  });
+
+  it("treats a missing-skill reply as absent instead of a crash", async () => {
+    const server = installServer();
+    const original = server.transport.callTool.bind(server.transport);
+    server.transport.callTool = async (name, args) => {
+      if (name === "memory_skill_get") return { error: `No active skill named '${String(args.name)}'` };
+      return original(name, args);
+    };
+    const result = await installMotifvox(server.transport, { apply: false });
+    expect(result.text).toMatch(/Skill motifvox-onboard: create/);
   });
 });
