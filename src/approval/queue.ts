@@ -96,7 +96,7 @@ export class ApprovalQueue {
       summary: `Edited draft ${updated.id}. Voice rulebook is v${learned.version}. Not posted.`,
       facts: [
         {
-          kind: "preference",
+          kind: "note",
           subject: `motifvox voice ${updated.brandId}`,
           tags: ["motifvox", "voice", "edit", `brand:${updated.brandId}`],
           content: `Edit on ${updated.id} moved the rulebook to v${learned.version}.`,
@@ -135,7 +135,7 @@ export class ApprovalQueue {
       summary: `Rejected draft ${updated.id}. Voice rulebook is v${learned.version}. Not posted.`,
       facts: [
         {
-          kind: "preference",
+          kind: "note",
           subject: `motifvox voice ${updated.brandId}`,
           tags: ["motifvox", "voice", "rejection", `brand:${updated.brandId}`],
           content: `Rejection of ${updated.id}: ${reason.trim()}`,

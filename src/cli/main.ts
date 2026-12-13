@@ -8,14 +8,15 @@ import { loadConfig, type MotifvoxConfig } from "../config.js";
 import { generateDrafts } from "../draft/generate.js";
 import { MotifvoxError } from "../errors.js";
 import { listenToMarket } from "../listen/listen.js";
-import { createMemory } from "../memory/create.js";
-import type { McpTransport } from "../memory/mcp.js";
+import { createMemory, requireTeamSharedConfig } from "../memory/create.js";
+import { HttpMcpTransport, type McpTransport } from "../memory/mcp.js";
 import { isTeamSharedMemory } from "../memory/teamshared.js";
 import { createLlmProvider, createXReader } from "../providers.js";
 import { recordOutcome, summarizeOutcomes } from "../results/tracker.js";
 import type { DraftStatus, MemoryAdapter } from "../types.js";
 import { onboard } from "../voice/onboard.js";
 import { INTERVIEW_QUESTIONS } from "../voice/questions.js";
+import { installMotifvox, uninstallMotifvox } from "../install/install.js";
 import { flag, flagBool, flagList, parseArgs, type ParsedArgs } from "./args.js";
 import { loadDotEnv } from "./dotenv.js";
 import { parseAnswersFile, parseSamples, parseThread, readText } from "./files.js";
@@ -44,6 +45,8 @@ Nothing in Phase 1 posts to X or anywhere else. Approve means ready-to-post.
   motifvox results record --draft id [--signups n] [--leads n] [--likes n]
   motifvox results list --brand id
   motifvox rulebook show --brand id [--version n]
+  motifvox install [--apply] [--budget 5] [--routine] [--cron "0 9 * * 1"] [--timezone UTC]
+  motifvox uninstall [--apply]
   motifvox agent register
   motifvox doctor
 
@@ -91,6 +94,27 @@ async function dispatch(args: ParsedArgs, config: MotifvoxConfig, io: CliIo): Pr
     io.stdout(`${await doctorReport(config, io)}\n`);
     return;
   }
+  if (group === "install") {
+    const mcp = mcpFor(config, io);
+    if (mcp.connect) await mcp.connect();
+    const result = await installMotifvox(mcp, {
+      apply: flagBool(args, "apply"),
+      ...(flag(args, "budget") ? { budgetUsd: flag(args, "budget") } : {}),
+      ...(flag(args, "model") ? { model: flag(args, "model") } : {}),
+      routine: flagBool(args, "routine"),
+      ...(flag(args, "cron") ? { cron: flag(args, "cron") } : {}),
+      ...(flag(args, "timezone") ? { timezone: flag(args, "timezone") } : {}),
+    });
+    io.stdout(`${result.text}\n`);
+    return;
+  }
+  if (group === "uninstall") {
+    const mcp = mcpFor(config, io);
+    if (mcp.connect) await mcp.connect();
+    const result = await uninstallMotifvox(mcp, flagBool(args, "apply"));
+    io.stdout(`${result.text}\n`);
+    return;
+  }
   if (group === "onboard") return withMemory(config, io, (memory) => onboardCommand(args, config, io, memory, json));
   if (group === "listen") return withMemory(config, io, (memory) => listenCommand(args, config, io, memory, json));
   if (group === "draft") return withMemory(config, io, (memory) => draftCommand(args, config, io, memory, json));
@@ -107,6 +131,12 @@ async function dispatch(args: ParsedArgs, config: MotifvoxConfig, io: CliIo): Pr
     return withMemory(config, io, (memory) => agentCommand(io, memory, json));
   }
   throw new MotifvoxError("usage", `Unknown command. Run motifvox --help.`);
+}
+
+function mcpFor(config: MotifvoxConfig, io: CliIo): McpTransport {
+  if (io.transport) return io.transport;
+  const team = requireTeamSharedConfig(config);
+  return new HttpMcpTransport({ url: team.mcpUrl, apiKey: team.apiKey });
 }
 
 async function withMemory(

@@ -13,9 +13,23 @@ const ALLOWED_TOOLS = new Set([
   "memory_recall",
   "memory_get",
   "memory_skill_get",
+  "memory_skill_set",
+  "memory_playbook_get",
+  "memory_playbook_set",
   "request_gated_approval",
   "review_decide",
   "agent_create",
+  "agent_get",
+  "agent_list",
+  "agent_update",
+  "agent_export",
+  "agent_import",
+  "agent_routine_list",
+  "agent_routine_set",
+  "secret_list",
+  "work_create",
+  "work_get",
+  "work_list",
 ]);
 
 export function assertMotifvoxTool(name: string): void {

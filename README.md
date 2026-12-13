@@ -1,10 +1,78 @@
 # Motifvox
 
-Motifvox is a voice-first marketing assistant. It keeps a falsifiable voice rulebook, remembers what was drafted and what a person changed, and drafts X posts for review. Phase 1 never posts. Approve means **ready-to-post**. A person posts by hand.
+Motifvox is a voice-first marketing assistant that lives inside TeamShared. It learns a brand's voice, drafts posts, and waits for a person to approve them. It never posts on its own. You copy the approved text and post it yourself.
 
-TeamShared is the required memory system. Motifvox is the product. There is no local-only mode.
+## Add Motifvox to your TeamShared
 
-The core is a TypeScript library. A later web app (Next.js on Vercel) and a public MCP connector can import it. They should not grow a second copy of the voice, queue, or memory code.
+You need a TeamShared org where you are an admin, and a TeamShared API key. The key is a bearer token that starts with `tsk_`.
+
+On your computer, with Node 22 or newer:
+
+```bash
+npm install
+cp .env.example .env
+```
+
+Put the key in `.env` as `TEAMSHARED_API_KEY`. For your own org, set `TEAMSHARED_MCP_URL` to `https://teamshared.com/mcp`. To pin one org, use `https://teamshared.com/o/ORG_SLUG/mcp`.
+
+See the plan before anything is written:
+
+```bash
+npm run motifvox -- install
+```
+
+That dry run lists the agent, the skills, the playbooks, and a weekly routine that stays off. When it looks right:
+
+```bash
+npm run motifvox -- install --apply
+```
+
+What gets created:
+
+- An agent named **Motifvox** on the Agents page. People message it from Inbox > New message.
+- Skills on the Skills page: onboard, draft, review, results, and listen.
+- Two playbooks on the Playbooks page, each with a Launch run button: `motifvox-onboard-brand` and `motifvox-weekly-drafts`.
+- A weekly routine that is off until you turn it on.
+
+The install sets a spend cap of $5 per month. A cap of $0 blocks every run. Change the cap with `--budget 5` (or another amount) on the same command.
+
+Listening to X is optional. In Settings > Security > Vault, add a secret named `X_BEARER_TOKEN` and grant it to the Motifvox agent. Do not paste the token into chat. Without it, Motifvox says listening is unavailable.
+
+## How to use it
+
+**Onboard a brand.** In Inbox, choose New message and write to Motifvox. Ask it to learn a brand, and answer its questions (who it is for, the offer, how posts should sound, words to avoid, and a couple of examples). Or open Playbooks and click Launch run on `motifvox-onboard-brand`.
+
+**Draft.** Message Motifvox, for example: "Draft 3 posts for Harbor about why the voice drifts between sessions." You get single posts unless you ask for a thread: "Draft 3 posts, and include one thread." Or click Launch run on `motifvox-weekly-drafts`.
+
+**Approve, edit, or reject.** Each draft is a Work item of type approval. Open Work, read the text and the lint score, and approve, edit, or reject it there. Approve only marks the draft ready. Copy the text and post it yourself. Motifvox does not post it.
+
+**Record results.** Message Motifvox with the numbers you actually have, such as "Harbor's drift post got 2 signups and 1 lead. Likes were not recorded." A missing number stays "not recorded". A real zero stays zero.
+
+**Weekly routine.** Turn it on with `npm run motifvox -- install --apply --routine`. Turn it off with `npm run motifvox -- install --apply` (the routine stays, disabled) or `npm run motifvox -- uninstall --apply`.
+
+## Cost and safety
+
+A draft run is one short pass on a small model plus about 15 TeamShared tool calls, not the 60-plus calls an early live run used. On a mini model that is typically a few cents. The default cap is $5 per month, which covers many of those runs. Exact router prices were not measured here.
+
+Motifvox never posts, publishes, or sends mail. `message_send` only replies in the TeamShared Inbox. The org soul is not used as the brand voice. Voice memories are stored as notes, not preferences, because TeamShared copies preferences into the soul that every agent sees.
+
+`npm run motifvox -- uninstall` shows the plan. `--apply` pauses the agent and turns the routine off. Skills, playbooks, memories, Work items, and Vault secrets are not deleted.
+
+## FAQ
+
+**Does approve post the draft?** No. You copy it and post it yourself.
+
+**Where do replies show up?** Inbox > Messages. There is no separate chat window.
+
+**Can I install it twice?** Yes. The second run changes only what is different.
+
+**Who can install it?** An org admin. The API key must be allowed to manage agents.
+
+**What if the spend cap is $0?** The agent refuses every run. Set a cap above zero.
+
+## For developers
+
+The same voice, drafts, and reviews are a TypeScript library and a CLI. TeamShared is the only store. There is no local-only mode. The CLI and the TeamShared agent share subjects and tags, so each can read what the other saved.
 
 ## What Phase 1 does
 
@@ -187,7 +255,7 @@ The end-to-end test onboards, listens with a fake X client, drafts with a script
 
 - No posting, liking, following, or deleting on X.
 - No package publish. The package is `"private": true`.
-- No web UI and no hosted MCP server yet.
+- No hosted Motifvox server. People use the Motifvox agent inside TeamShared.
 - Website fetch strips tags from one page. It is not a crawler.
 - Outcome numbers do not yet change the rules by themselves.
 - X reads are a single page, with no backfill.

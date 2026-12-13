@@ -51,7 +51,7 @@ export async function onboard(options: {
   const summary = voiceSummary(rulebook);
   await options.memory.remember({
     brandId: rulebook.brandId,
-    kind: "preference",
+    kind: "note",
     subject: `motifvox voice ${rulebook.brandId}`,
     tags: ["motifvox", "voice", `brand:${rulebook.brandId}`],
     content: summary,

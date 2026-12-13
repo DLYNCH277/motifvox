@@ -200,7 +200,7 @@ export class TeamSharedMemory implements MemoryAdapter {
       );
     }
     const title = `Motifvox voice rulebook ${rulebook.brandId} v${rulebook.version}`;
-    await this.rememberRecord(rulebook.brandId, subject, title, rulebook, "preference");
+    await this.rememberRecord(rulebook.brandId, subject, title, rulebook, "note");
     const highest = await this.highestRulebook(rulebook.brandId, rulebook);
     if (!highest) {
       throw new MotifvoxError(
@@ -213,7 +213,7 @@ export class TeamSharedMemory implements MemoryAdapter {
       latestSubject(rulebook.brandId),
       `Motifvox latest pointer ${rulebook.brandId}`,
       { latestVersion: highest.version, brandId: rulebook.brandId },
-      "preference",
+      "note",
     );
     await this.updateIndex(rulebook.brandId, (index) => {
       if (!index.rulebookVersions.includes(rulebook.version)) index.rulebookVersions.push(rulebook.version);
@@ -277,17 +277,20 @@ export class TeamSharedMemory implements MemoryAdapter {
   async listDrafts(brandId: string, status?: DraftStatus): Promise<Draft[]> {
     await this.gate();
     assertBrandId(brandId);
-    const ids = new Set<string>();
     const index = await this.readIndex(brandId, true);
-    for (const id of index.draftIds) if (typeof id === "string" && id) ids.add(id);
+    const byId = new Map<string, Draft>();
     for (const value of await this.pullTagged(brandId, "draft")) {
       const draft = asDraft(value, brandId);
-      if (draft) ids.add(draft.id);
+      if (draft) byId.set(draft.id, draft);
+    }
+    for (const id of index.draftIds) {
+      if (typeof id !== "string" || !id || byId.has(id)) continue;
+      const draft = await this.getDraft(id);
+      if (draft && draft.brandId === brandId) byId.set(draft.id, draft);
     }
     const drafts: Draft[] = [];
-    for (const id of ids) {
-      const draft = await this.getDraft(id);
-      if (draft && draft.brandId === brandId && (!status || draft.status === status)) drafts.push(draft);
+    for (const draft of byId.values()) {
+      if (!status || draft.status === status) drafts.push(draft);
     }
     return drafts.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
@@ -499,22 +502,21 @@ export class TeamSharedMemory implements MemoryAdapter {
   private async updateIndex(brandId: string, mutate: (index: BrandIndex) => void): Promise<void> {
     const current = await this.readIndex(brandId, true);
     mutate(current);
-    const again = await this.pullJson<BrandIndex>(`motifvox:index:${brandId}`);
-    const merged = unionIndex(current, again);
-    this.indexes.set(brandId, merged);
-    await this.rememberRecord(brandId, `motifvox:index:${brandId}`, `Motifvox index for ${brandId}`, merged);
+    this.indexes.set(brandId, current);
+    await this.rememberRecord(brandId, `motifvox:index:${brandId}`, `Motifvox index for ${brandId}`, current);
   }
 
   /** Highest version that is actually stored, not whatever `:latest` happens to say. */
   private async highestRulebook(brandId: string, also?: VoiceRulebook): Promise<VoiceRulebook | null> {
-    const versions = new Set(await this.knownRulebookVersions(brandId));
-    if (also) versions.add(also.version);
-    let best: VoiceRulebook | null = also ?? null;
-    for (const version of versions) {
+    const versions = [...new Set(await this.knownRulebookVersions(brandId))].sort((a, b) => b - a);
+    if (also) versions.unshift(also.version);
+    const unique = [...new Set(versions)];
+    if (also && also.version === unique[0]) return also;
+    for (const version of unique) {
       const stored = await this.loadRulebookVersion(brandId, version);
-      if (stored && (!best || stored.version > best.version)) best = stored;
+      if (stored) return stored;
     }
-    return best;
+    return also ?? null;
   }
 
   private async loadRulebookVersion(brandId: string, version: number): Promise<VoiceRulebook | null> {
@@ -531,12 +533,11 @@ export class TeamSharedMemory implements MemoryAdapter {
       query: `motifvox rulebook ${brandId}`,
       filters: { tags: ["motifvox", `brand:${brandId}`, "rulebook"] },
       includeSuperseded: true,
+      hydrate: false,
     });
     for (const hit of hits) {
       const fromSubject = versionFromSubject(hit.subject, brandId);
       if (fromSubject) versions.add(fromSubject);
-      const found = asRulebook(parseStoredJson<unknown>(hit.content), brandId);
-      if (found) versions.add(found.version);
     }
     return [...versions].filter((version) => Number.isSafeInteger(version) && version >= 1);
   }
@@ -580,6 +581,8 @@ export class TeamSharedMemory implements MemoryAdapter {
     query: string;
     filters: Record<string, unknown>;
     includeSuperseded?: boolean;
+    /** False skips memory_get. Use it when only the subject is needed. */
+    hydrate?: boolean;
   }): Promise<RecallHit[]> {
     const filters = normalizeFilters(args.filters);
     const result = await this.retrieveIfTruncated(
@@ -600,6 +603,7 @@ export class TeamSharedMemory implements MemoryAdapter {
       );
     }
     const hits = raw.filter((hit) => keepRecallHit(hit, filters, args.includeSuperseded === true));
+    if (args.hydrate === false) return hits;
     return this.hydrate(hits);
   }
 
