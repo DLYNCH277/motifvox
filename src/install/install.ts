@@ -300,49 +300,58 @@ async function readBody(
   return { body, ...(version !== undefined ? { version } : {}) };
 }
 
+const ORG_VAULT_NOTE =
+  "Couldn't check the org vault from an API key. If you want X listening, add X_BEARER_TOKEN in Settings > Security > Vault.";
+
 async function vaultReport(mcp: McpTransport): Promise<string> {
   const agent = await secretNames(mcp, "agent");
   const org = await secretNames(mcp, "org");
   const lines = [
-    agent.found ? "Found X_BEARER_TOKEN in the agent vault." : agent.error ? `Could not check the agent vault: ${agent.error}` : "X_BEARER_TOKEN is not in the agent vault.",
-    org.found ? "Found X_BEARER_TOKEN in the org vault." : org.error ? `Could not check the org vault: ${org.error}` : "X_BEARER_TOKEN is not in the org vault.",
+    vaultLine("agent", agent),
+    vaultLine("org", org),
     "Only secret names were checked. Values were not read.",
   ];
-  if (!agent.found && !org.found) {
+  if (!agent.found && !org.found && !org.note) {
     lines.push("Listening stays unavailable until an admin adds X_BEARER_TOKEN under Settings > Security > Vault and grants it to the Motifvox agent.");
   }
   return lines.join(" ");
 }
 
+function vaultLine(kind: "agent" | "org", result: { found: boolean; error?: string; note?: string }): string {
+  if (result.note) return result.note;
+  if (result.found) return `Found X_BEARER_TOKEN in the ${kind} vault.`;
+  if (result.error) return `Could not check the ${kind} vault: ${result.error}`;
+  return `X_BEARER_TOKEN is not in the ${kind} vault.`;
+}
+
 async function secretNames(
   mcp: McpTransport,
   kind: "agent" | "org",
-): Promise<{ found: boolean; error?: string }> {
+): Promise<{ found: boolean; error?: string; note?: string }> {
   try {
     const result = await mcp.callTool("secret_list", { kind });
+    if (kind === "org" && teamSharedStatusCode(result) === "agent_seat_refused") return { found: false, note: ORG_VAULT_NOTE };
     const failure = teamSharedFailure(result);
     if (failure) return { found: false, error: failure };
-    return { found: collectNames(result).some((name) => name === "X_BEARER_TOKEN") };
+    return { found: listedSecretNames(result).includes("X_BEARER_TOKEN") };
   } catch (error) {
+    if (kind === "org" && teamSharedStatusCode(error) === "agent_seat_refused") return { found: false, note: ORG_VAULT_NOTE };
     return { found: false, error: error instanceof Error ? error.message : String(error) };
   }
 }
 
-function collectNames(value: unknown): string[] {
+/** Names from a secrets/names array. A reply with no array, such as {count:0}, lists nothing. */
+function listedSecretNames(value: unknown): string[] {
+  const record = jsonRecord(value);
+  if (!record) return [];
+  const list = record.secrets ?? record.names ?? record.items;
+  if (!Array.isArray(list)) return [];
   const names: string[] = [];
-  const visit = (item: unknown): void => {
-    if (!item || typeof item !== "object") return;
-    if (Array.isArray(item)) {
-      item.forEach(visit);
-      return;
-    }
-    const record = item as Record<string, unknown>;
-    if (typeof record.name === "string") names.push(record.name);
-    for (const child of Object.values(record)) {
-      if (child && typeof child === "object") visit(child);
-    }
-  };
-  visit(value);
+  for (const item of list) {
+    if (typeof item === "string" && item.length > 0) names.push(item);
+    const row = jsonRecord(item);
+    if (row && typeof row.name === "string" && row.name.length > 0) names.push(row.name);
+  }
   return names;
 }
 
@@ -380,24 +389,44 @@ function isLookup(name: string): boolean {
 
 /** Missing agent, skill, playbook, procedure, or routine. */
 function isAbsent(value: unknown): boolean {
+  if (isEmptyRecord(value)) return true;
+  const message = detailText(value);
+  if (/no active skill named/i.test(message)) return true;
   const code = teamSharedStatusCode(value);
   if (ABSENT_CODES.has(code)) return true;
+  if (code === "bad_request") return false;
   if (code && !isWrapperCode(code)) return false;
-  const message = value instanceof Error ? value.message : typeof value === "string" ? value : JSON.stringify(value ?? "");
-  return /no agent record|no active skill named|no active playbook|no active procedure|no active routine|routine not found|not found|unknown skill|unknown playbook|unknown procedure|unknown routine/i.test(
+  return /no agent record|no active playbook|no active procedure|no active routine|routine not found|not found|unknown skill|unknown playbook|unknown procedure|unknown routine/i.test(
     message,
   );
 }
 
 /**
  * Status code for a TeamShared reply or thrown tool error.
- * Connection wrappers such as mcp_tool_error keep the real code in the message (`unknown_agent: ...`).
+ * The structured server code wins. A wrapper such as mcp_tool_error then uses the message prefix.
  */
 function teamSharedStatusCode(value: unknown): string {
+  if (value instanceof MotifvoxError && value.serverCode && !isWrapperCode(value.serverCode.toLowerCase())) {
+    return value.serverCode.toLowerCase();
+  }
   const outer = outerCode(value);
   if (isWrapperCode(outer)) return leadingCode(messageOf(value)) || outer;
   if (outer) return outer;
   return leadingCode(messageOf(value));
+}
+
+function isEmptyRecord(value: unknown): boolean {
+  if (value instanceof Error || !value || typeof value !== "object" || Array.isArray(value)) return false;
+  return Object.keys(value).length === 0;
+}
+
+function detailText(value: unknown): string {
+  if (value instanceof Error) return value.message;
+  if (typeof value === "string") return value;
+  const record = jsonRecord(value);
+  if (!record) return "";
+  const nested = typeof record.error === "string" ? record.error : "";
+  return [messageOf(value), nested].filter((part) => part.length > 0).join(" ") || JSON.stringify(record);
 }
 
 function isWrapperCode(code: string): boolean {
