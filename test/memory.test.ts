@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 
 import { loadConfig } from "../src/config.js";
 import { generateDrafts } from "../src/draft/generate.js";
+import { MotifvoxError } from "../src/errors.js";
 import { HttpMcpTransport, interpretToolResult, parseRpcBody } from "../src/memory/mcp.js";
+import { liveToolError } from "./fixtures/live-lookups.js";
 import { TeamSharedMemory } from "../src/memory/teamshared.js";
 import type { LlmCompletionRequest, LlmProvider } from "../src/types.js";
 import type { McpTransport } from "../src/memory/mcp.js";
@@ -199,6 +201,14 @@ describe("MCP HTTP transport", () => {
     expect(() =>
       interpretToolResult({ content: [{ type: "text", text: "skill not found" }], isError: true }),
     ).toThrow(/skill not found/);
+    try {
+      interpretToolResult(liveToolError("bad_request", "bad_request: No active skill named 'motifvox-onboard'."));
+      expect.unreachable();
+    } catch (error) {
+      expect(error).toBeInstanceOf(MotifvoxError);
+      expect((error as MotifvoxError).code).toBe("mcp_tool_error");
+      expect((error as MotifvoxError).serverCode).toBe("bad_request");
+    }
   });
 
   it("speaks the streamable HTTP handshake and opens a new session once when the old one is missing", async () => {

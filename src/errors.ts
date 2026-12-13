@@ -1,10 +1,13 @@
 export class MotifvoxError extends Error {
   readonly code: string;
+  /** TeamShared's own code, when the connection wrapped the tool error. */
+  readonly serverCode?: string;
 
-  constructor(code: string, message: string, options?: { cause?: unknown }) {
-    super(message, options);
+  constructor(code: string, message: string, options?: { cause?: unknown; serverCode?: string }) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "MotifvoxError";
     this.code = code;
+    if (options?.serverCode) this.serverCode = options.serverCode;
   }
 }
 

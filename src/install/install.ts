@@ -3,6 +3,7 @@ import type { McpTransport } from "../memory/mcp.js";
 import { jsonRecord } from "../text.js";
 import {
   AGENT_DISPLAY_NAME,
+  AGENT_RECORD_ID,
   AGENT_SLUG,
   DEFAULT_BUDGET_PERIOD,
   DEFAULT_BUDGET_USD,
@@ -97,7 +98,7 @@ export async function installMotifvox(mcp: McpTransport, options: InstallOptions
     await callTeamShared(
       mcp,
       "agent_update",
-      { slug: AGENT_SLUG, budget_usd: budgetUsd, budget_period: DEFAULT_BUDGET_PERIOD },
+      { slug: AGENT_RECORD_ID, budget_usd: budgetUsd, budget_period: DEFAULT_BUDGET_PERIOD },
       created,
     );
     created.push(`spend cap $${budgetUsd}/${DEFAULT_BUDGET_PERIOD}`);
@@ -143,7 +144,7 @@ export async function installMotifvox(mcp: McpTransport, options: InstallOptions
       mcp,
       "agent_routine_set",
       {
-        agent_slug: AGENT_SLUG,
+        agent_slug: AGENT_RECORD_ID,
         name: ROUTINE_NAME,
         cron,
         timezone,
@@ -177,7 +178,7 @@ export async function uninstallMotifvox(mcp: McpTransport, apply: boolean): Prom
       mcp,
       "agent_routine_set",
       {
-        agent_slug: AGENT_SLUG,
+        agent_slug: AGENT_RECORD_ID,
         name: ROUTINE_NAME,
         cron: DEFAULT_CRON,
         timezone: DEFAULT_TIMEZONE,
@@ -186,7 +187,7 @@ export async function uninstallMotifvox(mcp: McpTransport, apply: boolean): Prom
       },
       created,
     );
-    await callTeamShared(mcp, "agent_update", { slug: AGENT_SLUG, status: "paused" }, created);
+    await callTeamShared(mcp, "agent_update", { slug: AGENT_RECORD_ID, status: "paused" }, created);
   }
   return { text: lines.join("\n"), applied: apply };
 }
@@ -201,21 +202,11 @@ async function callTeamShared(
   try {
     result = await mcp.callTool(name, args);
   } catch (error) {
+    if (isLookup(name) && isAbsent(error)) return null;
     const message = error instanceof Error ? error.message : String(error);
-    if (isMissingRecord(message) && (name === "memory_skill_get" || name === "memory_playbook_get" || name === "agent_get")) {
-      return null;
-    }
     throw partialFailure(message, created);
   }
-  const record = jsonRecord(result);
-  const missingReply =
-    (name === "memory_skill_get" || name === "memory_playbook_get") &&
-    isMissingRecord(JSON.stringify(result)) &&
-    !record?.body_md &&
-    !record?.body &&
-    !record?.tool_recipe &&
-    !record?.steps_md;
-  if (missingReply) return null;
+  if (isLookup(name) && isAbsent(result)) return null;
   const failure = teamSharedFailure(result);
   if (failure) throw partialFailure(failure, created);
   return result;
@@ -227,8 +218,7 @@ export function teamSharedFailure(result: unknown): string | null {
   if (!record) return null;
   const status = typeof record.status === "string" ? record.status.toLowerCase() : "";
   const errorField = record.error;
-  const nested = jsonRecord(errorField);
-  const code = typeof record.code === "string" ? record.code : nested && typeof nested.code === "string" ? nested.code : "";
+  const code = teamSharedStatusCode(record);
   const failed =
     record.ok === false ||
     record.isError === true ||
@@ -260,10 +250,11 @@ function errorMessages(record: Record<string, unknown>): string[] {
 
 function partialFailure(message: string, created: string[]): MotifvoxError {
   const done = created.length > 0 ? `Already created: ${created.join("; ")}.` : "Nothing was written.";
-  return new MotifvoxError(
-    "teamshared_rejected",
-    `TeamShared said: ${message} ${done} If something was created, run motifvox uninstall --apply to pause the agent and turn the routine off.`,
-  );
+  const undo =
+    created.length > 0
+      ? " If something was created, run motifvox uninstall --apply to pause the agent and turn the routine off."
+      : "";
+  return new MotifvoxError("teamshared_rejected", `TeamShared said: ${message} ${done}${undo}`);
 }
 
 function validationSummary(result: unknown): string {
@@ -288,7 +279,7 @@ function modelNote(result: unknown, model: string): string {
 }
 
 async function readAgent(mcp: McpTransport): Promise<boolean> {
-  const result = await callTeamShared(mcp, "agent_get", { slug: AGENT_SLUG }, []);
+  const result = await callTeamShared(mcp, "agent_get", { slug: AGENT_RECORD_ID }, []);
   const record = jsonRecord(result);
   return Boolean(record && (record.slug || record.display_name || record.agent));
 }
@@ -309,49 +300,58 @@ async function readBody(
   return { body, ...(version !== undefined ? { version } : {}) };
 }
 
+const ORG_VAULT_NOTE =
+  "Couldn't check the org vault from an API key. If you want X listening, add X_BEARER_TOKEN in Settings > Security > Vault.";
+
 async function vaultReport(mcp: McpTransport): Promise<string> {
   const agent = await secretNames(mcp, "agent");
   const org = await secretNames(mcp, "org");
   const lines = [
-    agent.found ? "Found X_BEARER_TOKEN in the agent vault." : agent.error ? `Could not check the agent vault: ${agent.error}` : "X_BEARER_TOKEN is not in the agent vault.",
-    org.found ? "Found X_BEARER_TOKEN in the org vault." : org.error ? `Could not check the org vault: ${org.error}` : "X_BEARER_TOKEN is not in the org vault.",
+    vaultLine("agent", agent),
+    vaultLine("org", org),
     "Only secret names were checked. Values were not read.",
   ];
-  if (!agent.found && !org.found) {
+  if (!agent.found && !org.found && !org.note) {
     lines.push("Listening stays unavailable until an admin adds X_BEARER_TOKEN under Settings > Security > Vault and grants it to the Motifvox agent.");
   }
   return lines.join(" ");
 }
 
+function vaultLine(kind: "agent" | "org", result: { found: boolean; error?: string; note?: string }): string {
+  if (result.note) return result.note;
+  if (result.found) return `Found X_BEARER_TOKEN in the ${kind} vault.`;
+  if (result.error) return `Could not check the ${kind} vault: ${result.error}`;
+  return `X_BEARER_TOKEN is not in the ${kind} vault.`;
+}
+
 async function secretNames(
   mcp: McpTransport,
   kind: "agent" | "org",
-): Promise<{ found: boolean; error?: string }> {
+): Promise<{ found: boolean; error?: string; note?: string }> {
   try {
     const result = await mcp.callTool("secret_list", { kind });
+    if (kind === "org" && teamSharedStatusCode(result) === "agent_seat_refused") return { found: false, note: ORG_VAULT_NOTE };
     const failure = teamSharedFailure(result);
     if (failure) return { found: false, error: failure };
-    return { found: collectNames(result).some((name) => name === "X_BEARER_TOKEN") };
+    return { found: listedSecretNames(result).includes("X_BEARER_TOKEN") };
   } catch (error) {
+    if (kind === "org" && teamSharedStatusCode(error) === "agent_seat_refused") return { found: false, note: ORG_VAULT_NOTE };
     return { found: false, error: error instanceof Error ? error.message : String(error) };
   }
 }
 
-function collectNames(value: unknown): string[] {
+/** Names from a secrets/names array. A reply with no array, such as {count:0}, lists nothing. */
+function listedSecretNames(value: unknown): string[] {
+  const record = jsonRecord(value);
+  if (!record) return [];
+  const list = record.secrets ?? record.names ?? record.items;
+  if (!Array.isArray(list)) return [];
   const names: string[] = [];
-  const visit = (item: unknown): void => {
-    if (!item || typeof item !== "object") return;
-    if (Array.isArray(item)) {
-      item.forEach(visit);
-      return;
-    }
-    const record = item as Record<string, unknown>;
-    if (typeof record.name === "string") names.push(record.name);
-    for (const child of Object.values(record)) {
-      if (child && typeof child === "object") visit(child);
-    }
-  };
-  visit(value);
+  for (const item of list) {
+    if (typeof item === "string" && item.length > 0) names.push(item);
+    const row = jsonRecord(item);
+    if (row && typeof row.name === "string" && row.name.length > 0) names.push(row.name);
+  }
   return names;
 }
 
@@ -363,6 +363,95 @@ function stringField(record: Record<string, unknown>, keys: string[]): string | 
   return undefined;
 }
 
-function isMissingRecord(message: string): boolean {
-  return /not found|no active skill named|no active playbook|unknown skill|unknown playbook|404/i.test(message);
+const ABSENT_CODES = new Set([
+  "unknown_agent",
+  "unknown_skill",
+  "unknown_playbook",
+  "unknown_procedure",
+  "unknown_routine",
+  "not_found",
+  "skill_not_found",
+  "playbook_not_found",
+]);
+
+const LOOKUP_TOOLS = new Set([
+  "agent_get",
+  "memory_skill_get",
+  "memory_playbook_get",
+  "memory_procedure_get",
+  "agent_routine_get",
+  "agent_routine_list",
+]);
+
+function isLookup(name: string): boolean {
+  return LOOKUP_TOOLS.has(name);
+}
+
+/** Missing agent, skill, playbook, procedure, or routine. */
+function isAbsent(value: unknown): boolean {
+  if (isEmptyRecord(value)) return true;
+  const message = detailText(value);
+  if (/no active skill named/i.test(message)) return true;
+  const code = teamSharedStatusCode(value);
+  if (ABSENT_CODES.has(code)) return true;
+  if (code === "bad_request") return false;
+  if (code && !isWrapperCode(code)) return false;
+  return /no agent record|no active playbook|no active procedure|no active routine|routine not found|not found|unknown skill|unknown playbook|unknown procedure|unknown routine/i.test(
+    message,
+  );
+}
+
+/**
+ * Status code for a TeamShared reply or thrown tool error.
+ * The structured server code wins. A wrapper such as mcp_tool_error then uses the message prefix.
+ */
+function teamSharedStatusCode(value: unknown): string {
+  if (value instanceof MotifvoxError && value.serverCode && !isWrapperCode(value.serverCode.toLowerCase())) {
+    return value.serverCode.toLowerCase();
+  }
+  const outer = outerCode(value);
+  if (isWrapperCode(outer)) return leadingCode(messageOf(value)) || outer;
+  if (outer) return outer;
+  return leadingCode(messageOf(value));
+}
+
+function isEmptyRecord(value: unknown): boolean {
+  if (value instanceof Error || !value || typeof value !== "object" || Array.isArray(value)) return false;
+  return Object.keys(value).length === 0;
+}
+
+function detailText(value: unknown): string {
+  if (value instanceof Error) return value.message;
+  if (typeof value === "string") return value;
+  const record = jsonRecord(value);
+  if (!record) return "";
+  const nested = typeof record.error === "string" ? record.error : "";
+  return [messageOf(value), nested].filter((part) => part.length > 0).join(" ") || JSON.stringify(record);
+}
+
+function isWrapperCode(code: string): boolean {
+  return code === "error" || code.startsWith("mcp_");
+}
+
+function outerCode(value: unknown): string {
+  if (value instanceof MotifvoxError) return value.code.toLowerCase();
+  const record = jsonRecord(value);
+  const nested = record ? jsonRecord(record.error) : null;
+  const coded = stringField(record ?? {}, ["code"]) || stringField(nested ?? {}, ["code"]);
+  if (coded && /^[a-z][a-z0-9_]*$/i.test(coded)) return coded.toLowerCase();
+  return "";
+}
+
+function messageOf(value: unknown): string {
+  if (value instanceof Error) return value.message;
+  const record = jsonRecord(value);
+  if (typeof record?.message === "string") return record.message;
+  const nested = record ? jsonRecord(record.error) : null;
+  if (typeof nested?.message === "string") return nested.message;
+  return typeof value === "string" ? value : "";
+}
+
+function leadingCode(message: string): string {
+  const prefixed = message.match(/^([a-z][a-z0-9_]*)\s*:/i);
+  return prefixed?.[1]?.toLowerCase() ?? "";
 }

@@ -3,7 +3,21 @@ import { describe, expect, it } from "vitest";
 import { runCli } from "../src/cli/main.js";
 import { draftWorkArgs, SKILLS, TOOL_PATTERNS, assertSafeToolPatterns } from "../src/install/catalog.js";
 import { installMotifvox, uninstallMotifvox } from "../src/install/install.js";
-import type { McpTransport } from "../src/memory/mcp.js";
+import { MotifvoxError } from "../src/errors.js";
+import { interpretToolResult, type McpTransport } from "../src/memory/mcp.js";
+import {
+  AGENT_MISSING_TEXT,
+  AGENT_VAULT_EMPTY,
+  EMPTY_PLAYBOOK,
+  ORG_VAULT_REFUSED_TEXT,
+  liveToolError,
+  missingSkillText,
+} from "./fixtures/live-lookups.js";
+
+/** Throws the same MotifvoxError the MCP connection throws for a live tool error. */
+function throwLive(code: string, text: string): never {
+  return interpretToolResult(liveToolError(code, text)) as never;
+}
 
 function installServer() {
   const calls: { name: string; args: Record<string, unknown> }[] = [];
@@ -177,7 +191,109 @@ describe("TeamShared installer", () => {
     expect(text).toMatch(/unknown field\(s\): budget_period, budget_usd/);
     expect(text).toMatch(/version must be 1/);
     expect(text).toMatch(/Nothing was written/);
+    expect(text).not.toMatch(/uninstall/);
     expect(calls.some((call) => call.name === "memory_skill_set")).toBe(false);
+  });
+
+  it("finishes a dry run from the live lookup shapes and does not mention uninstall", async () => {
+    const names: string[] = [];
+    const transport: McpTransport = {
+      async callTool(name, args) {
+        names.push(name);
+        if (name === "agent_import") return { ok: true, applied: false, action: "create" };
+        if (name === "agent_get") {
+          expect(args.slug).toBe("agent-motifvox");
+          throwLive("unknown_agent", AGENT_MISSING_TEXT);
+        }
+        if (name === "memory_skill_get") throwLive("bad_request", missingSkillText(String(args.name)));
+        if (name === "memory_playbook_get") return EMPTY_PLAYBOOK;
+        if (name === "secret_list" && args.kind === "agent") return AGENT_VAULT_EMPTY;
+        if (name === "secret_list" && args.kind === "org") throwLive("agent_seat_refused", ORG_VAULT_REFUSED_TEXT);
+        throw new Error(`unexpected ${name}`);
+      },
+    };
+    const result = await installMotifvox(transport, { apply: false });
+    expect(result.applied).toBe(false);
+    expect(result.text).toMatch(/Agent record: create it/);
+    expect(result.text).toMatch(/Skill motifvox-onboard: create/);
+    expect(result.text).toMatch(/Playbook motifvox-onboard-brand: create/);
+    expect(result.text).toMatch(/X_BEARER_TOKEN is not in the agent vault/);
+    expect(result.text).toContain(
+      "Couldn't check the org vault from an API key. If you want X listening, add X_BEARER_TOKEN in Settings > Security > Vault.",
+    );
+    expect(result.text).not.toMatch(/agent_seat_refused/);
+    expect(result.text).not.toMatch(/uninstall/);
+    expect(names).not.toContain("agent_routine_get");
+    expect(names).not.toContain("agent_routine_list");
+    expect(names).not.toContain("memory_procedure_get");
+  });
+
+  it("does not treat a general bad_request as a missing skill", async () => {
+    const transport: McpTransport = {
+      async callTool(name) {
+        if (name === "agent_import") return { ok: true, applied: false, action: "create" };
+        if (name === "agent_get") throwLive("unknown_agent", AGENT_MISSING_TEXT);
+        if (name === "memory_skill_get") throwLive("bad_request", "bad_request: name must be a string");
+        return {};
+      },
+    };
+    await expect(installMotifvox(transport, { apply: false })).rejects.toThrow(/name must be a string/);
+    await expect(installMotifvox(transport, { apply: false })).rejects.toThrow(/Nothing was written/);
+    await expect(installMotifvox(transport, { apply: false })).rejects.not.toThrow(/uninstall/);
+  });
+
+  it("prefers the structured server code over the message prefix", async () => {
+    let thrown: MotifvoxError | undefined;
+    try {
+      throwLive("bad_request", AGENT_MISSING_TEXT);
+    } catch (error) {
+      thrown = error as MotifvoxError;
+    }
+    expect(thrown?.code).toBe("mcp_tool_error");
+    expect(thrown?.serverCode).toBe("bad_request");
+    const transport: McpTransport = {
+      async callTool(name) {
+        if (name === "agent_import") return { ok: true, applied: false, action: "create" };
+        if (name === "agent_get") throw thrown;
+        return { ok: true };
+      },
+    };
+    await expect(installMotifvox(transport, { apply: false })).rejects.toThrow(/no agent record/);
+  });
+
+  it("creates an empty playbook and sends expected_version only when the skill has one", async () => {
+    const skillWrites: Record<string, unknown>[] = [];
+    const playbookWrites: string[] = [];
+    const transport: McpTransport = {
+      async callTool(name, args) {
+        if (name === "agent_import") return { ok: true, applied: true, action: "create" };
+        if (name === "agent_get") throwLive("unknown_agent", AGENT_MISSING_TEXT);
+        if (name === "memory_skill_get" && args.name === "motifvox-draft") return { body_md: "stale draft", version: 4 };
+        if (name === "memory_skill_get" && args.name === "motifvox-review") return { body_md: "stale review" };
+        if (name === "memory_skill_get") throwLive("bad_request", missingSkillText(String(args.name)));
+        if (name === "memory_playbook_get") return EMPTY_PLAYBOOK;
+        if (name === "memory_skill_set") {
+          skillWrites.push(args);
+          return { version: 1 };
+        }
+        if (name === "memory_playbook_set") {
+          playbookWrites.push(String(args.name));
+          return { ok: true };
+        }
+        if (name === "agent_update" || name === "agent_routine_set") return { ok: true };
+        if (name === "secret_list" && args.kind === "org") throwLive("agent_seat_refused", ORG_VAULT_REFUSED_TEXT);
+        if (name === "secret_list") return AGENT_VAULT_EMPTY;
+        throw new Error(`unexpected ${name}`);
+      },
+    };
+    const result = await installMotifvox(transport, { apply: true });
+    expect(result.applied).toBe(true);
+    expect(playbookWrites).toEqual(["motifvox-onboard-brand", "motifvox-weekly-drafts"]);
+    const draft = skillWrites.find((args) => args.name === "motifvox-draft");
+    const review = skillWrites.find((args) => args.name === "motifvox-review");
+    expect(draft?.expected_version).toBe(4);
+    expect(review).toBeDefined();
+    expect(review).not.toHaveProperty("expected_version");
   });
 
   it("reports a partial apply and how to undo it", async () => {

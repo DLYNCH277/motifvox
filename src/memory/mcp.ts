@@ -227,7 +227,8 @@ export function interpretToolResult(raw: unknown): unknown {
     .filter((part) => part.length > 0)
     .join("\n");
   if (record.isError === true) {
-    throw new MotifvoxError("mcp_tool_error", text || "TeamShared tool returned an error.");
+    const serverCode = structuredErrorCode(record);
+    throw new MotifvoxError("mcp_tool_error", text || "TeamShared tool returned an error.", serverCode ? { serverCode } : undefined);
   }
   if (!text) return raw;
   try {
@@ -235,6 +236,25 @@ export function interpretToolResult(raw: unknown): unknown {
   } catch {
     return text;
   }
+}
+
+/** Code on the tool result's structured error. The text prefix is only a fallback. */
+function structuredErrorCode(record: Record<string, unknown>): string | undefined {
+  const structured = jsonRecord(record.structuredContent);
+  const meta = jsonRecord(record._meta);
+  const candidates = [record.error, structured, structured?.error, meta?.error, meta];
+  for (const candidate of candidates) {
+    const code = errorCode(candidate);
+    if (code) return code;
+  }
+  return undefined;
+}
+
+function errorCode(value: unknown): string | undefined {
+  if (typeof value === "string" && /^[a-z][a-z0-9_]*$/i.test(value)) return value;
+  const record = jsonRecord(value);
+  if (!record || typeof record.code !== "string" || !/^[a-z][a-z0-9_]*$/i.test(record.code)) return undefined;
+  return record.code;
 }
 
 function isMissingSession(status: number, body: string): boolean {
