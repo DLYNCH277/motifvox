@@ -177,7 +177,34 @@ describe("TeamShared installer", () => {
     expect(text).toMatch(/unknown field\(s\): budget_period, budget_usd/);
     expect(text).toMatch(/version must be 1/);
     expect(text).toMatch(/Nothing was written/);
+    expect(text).not.toMatch(/uninstall/);
     expect(calls.some((call) => call.name === "memory_skill_set")).toBe(false);
+  });
+
+  it("treats unknown_agent as not installed yet and does not mention uninstall on a dry run", async () => {
+    const slugs: string[] = [];
+    const transport: McpTransport = {
+      async callTool(name, args) {
+        if (name === "agent_import") return { ok: true, applied: false, action: "create" };
+        if (name === "agent_get") {
+          slugs.push(String(args.slug));
+          return {
+            code: "unknown_agent",
+            message: "no agent record 'agent-motifvox' in this org; list them with agent_list",
+          };
+        }
+        if (name === "memory_skill_get") return { code: "unknown_skill", message: `No active skill named '${String(args.name)}'` };
+        if (name === "memory_playbook_get") return { code: "unknown_playbook", message: "no active playbook" };
+        if (name === "secret_list") return { secrets: [] };
+        throw new Error(`unexpected ${name}`);
+      },
+    };
+    const result = await installMotifvox(transport, { apply: false });
+    expect(slugs).toEqual(["agent-motifvox"]);
+    expect(result.text).toMatch(/Agent record: create it/);
+    expect(result.text).toMatch(/Skill motifvox-onboard: create/);
+    expect(result.text).not.toMatch(/uninstall/);
+    expect(result.applied).toBe(false);
   });
 
   it("reports a partial apply and how to undo it", async () => {

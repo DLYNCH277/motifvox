@@ -6,7 +6,13 @@ import { CRAFT_GUIDE } from "../craft/craft.js";
  * The CLI stores the same subjects and tags, so either side can read the other.
  */
 
+/** Short slug. A live agent_import dry run accepted this in the spec. */
 export const AGENT_SLUG = "motifvox";
+/**
+ * Record id TeamShared reports in errors (`agent-<slug>`).
+ * agent_get, agent_update, and routines use this form.
+ */
+export const AGENT_RECORD_ID = "agent-motifvox";
 export const AGENT_DISPLAY_NAME = "Motifvox";
 /** Cheap default. The TeamShared router id was not confirmed on a live server. */
 export const DEFAULT_MODEL = "gpt-4o-mini";
