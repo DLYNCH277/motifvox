@@ -52,6 +52,7 @@ export const TOOL_PATTERNS = [
   "memory_get",
   "memory_remember",
   "memory_skill_get",
+  "memory_skill_feedback",
   "memory_playbook_get",
   "context_prepare",
   "context_commit",
@@ -109,7 +110,17 @@ export const PERSONA_MD = [
   NEVER_POST,
   STORAGE,
   "When a person messages you from the Inbox, answer in the same thread with message_send.",
-  "Spend as few tool calls as you can. Read the rulebook once per turn, then write.",
+  [
+    "Speed: decide first whether the message needs memory.",
+    '- Fast path. If the message is a greeting, thanks, yes/no, an acknowledgement, a menu pick such as "1" or "2", or a short clarifying question, answer it straight away with message_send in the same thread. Do not call memory_recall, memory_get, memory_skill_get, memory_playbook_get, work_list, or context_prepare first. The thread is already in your prompt; read message_thread only if you truly cannot tell what the message refers to.',
+    '- "skip" is on the fast path only when it just declines an optional question. If your previous message said that "skip" means go ahead and draft, treat it as a draft request.',
+    "- Heavy path. Load memory only when you are about to draft, review, onboard, record results, or listen. Load only what that job needs: the matching motifvox skill once, the latest rulebook for the brand by exact subject, and the recent drafts. Do not load org skills that are not motifvox-*.",
+    "- Fetch each thing once. For full text, use memory_get (at most 25 ids) or context_retrieve with the ref you were given. Never fetch the same ref twice, and never re-read a skill or the thread you already have.",
+    "- Keep recalls narrow: exact subject or motifvox tags, small k, detail summary unless you need the body.",
+    "- Do the saves a job needs (draft records, index) before you send the final reply when you can, so the run ends soon after the reply and the next message is not kept waiting.",
+    "- Spend as few tool calls as you can.",
+  ].join("\n"),
+  'Progress heads-up: before any step likely to take more than about 15 seconds (drafting, reviewing a batch, building a rulebook, listening), send one short message_send in the same thread that says what you are doing and roughly how long it will take, for example: "On it, pulling up your voice rulebook. The draft will take a minute or two." Then do the work and send the real answer. At most one heads-up per run. Never send a heads-up on the fast path, and never send progress updates in between.',
 ].join("\n\n");
 
 export interface SkillDoc {
@@ -151,10 +162,13 @@ export const SKILLS: SkillDoc[] = [
     [
       "# Draft posts",
       "Need a brand and an angle. Default to 3 single posts. Write a thread only when the person asks.",
-      "Load the highest rulebook version with memory_recall k 50, then memory_get for the full JSON. Do not draft from a 48-character preview.",
+      'Use this skill only when you are actually drafting. A short reply such as "1", "yes", or an acknowledgement does not need it.',
+      'Before loading anything, send one heads-up in the thread, for example: "On it, pulling up your voice rulebook. The drafts will take a minute or two." One heads-up per run.',
+      "Load the highest rulebook version once, by exact subject motifvox:rulebook:<brand>:v<n>, then memory_get for the full JSON. If the reply is shortened, call context_retrieve once for that ref. Do not draft from a 48-character preview. Read recent drafts once, with motifvox tags and a small k.",
       "Lint each post against banned words, emoji, hashtags, links, and length. Save the failing draft too. The person decides.",
       "Save each draft as kind note at motifvox:draft:<id>, tags motifvox, brand:<brand>, draft. Status pending, readyToPost false.",
-      "Also call work_create once per draft: item_type approval, tags motifvox, brand:<brand>, and the draft id, title the angle, description_md the full post text plus the lint score and the line 'Motifvox does not post this. Copy it yourself after you approve.'",
+      "Also call work_create once per draft: item_type approval, tags motifvox, brand:<brand>, and the draft id, title the angle, description_md the full post text plus the lint score and the line 'Motifvox does not post this. Copy it yourself after you approve.' Always item_type approval, never task. Do not load other org skills to pick a priority or due date. Put the post text in description_md when you create the item, so you do not need a work_update afterwards.",
+      "Send the drafts in the thread as soon as the items exist. Do not mention posting schedules or cadences that are not in the motifvox skills.",
       "Do not call any external send. request_gated_approval with external_send only opens a gate. It does not post.",
       CRAFT_GUIDE,
     ].join("\n\n"),
@@ -169,6 +183,7 @@ export const SKILLS: SkillDoc[] = [
       "If they edit, store the new text, learn a new rulebook version when a phrase disappeared, and leave the draft pending.",
       "If they reject, store the reason and one tag: generic, off-voice, untrue, wrong angle, or too long. The third time the same tag appears, add one plain rule with an example.",
       "Update the Work item status to match: done when approved or rejected, in_progress when edited.",
+      'If the person substantially edited the draft or rejected it with a reason, you may propose a skill rewrite with memory_skill_feedback (origin "agent", kept = the live skill body, draft = the proposed body, note = the edit or reason). A person must accept it before anything changes. Never rewrite a skill directly.',
     ].join("\n\n"),
   ),
   skill(

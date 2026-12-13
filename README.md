@@ -81,6 +81,23 @@ Motifvox never posts, publishes, or sends mail. `message_send` only replies in t
 
 **What if the spend cap is $0?** The agent refuses every run. Set a cap above zero.
 
+## Add your own skill
+
+Motifvox's skills are ordinary TeamShared skills, so you can add your own, for example a skill for LinkedIn posts or for a monthly recap.
+
+**In TeamShared**
+1. Save the skill with `memory_skill_set`: a lowercase name such as `motifvox-linkedin`, a one-line description, and the instructions as `body_md`. Start the body with the same HARD RULE block the other motifvox skills use, so it never posts.
+2. An org admin attaches it to the agent with `agent_update`, slug `agent-motifvox`, and `skill_slugs` set to the full list: the existing motifvox skills plus yours. `agent_update` replaces the list, so include every skill you want to keep. Agent-seat API keys cannot do this; an org admin has to.
+3. Message Motifvox and ask it to use the new skill.
+
+**In the repo**
+1. Add the skill to `SKILLS` and its name to `SKILL_NAMES` in `src/install/catalog.ts`. If it belongs to a flow, add it to that playbook's `skills` in `PLAYBOOKS` and `PLAYBOOK_DOCS`.
+2. Add or adjust a test in `test/install.test.ts`, then run `npm test`.
+3. Open a pull request. After it is merged, `npm run motifvox -- install` shows the plan and `install --apply` writes the new skill. Install needs an org admin.
+
+**Suggest an improvement**
+When you heavily edit or reject a draft, Motifvox can propose a rewrite of the skill it used. The proposal waits in TeamShared until a person accepts or rejects it. Nothing changes on its own.
+
 ## For developers
 
 The same voice, drafts, and reviews are a TypeScript library and a CLI. TeamShared is the only store. There is no local-only mode. The CLI and the TeamShared agent share subjects and tags, so each can read what the other saved.
