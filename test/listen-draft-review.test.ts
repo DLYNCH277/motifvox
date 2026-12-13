@@ -7,7 +7,7 @@ import { buildDraftMessages, generateDrafts } from "../src/draft/generate.js";
 import { clusterPosts } from "../src/listen/cluster.js";
 import { listenToMarket } from "../src/listen/listen.js";
 import { buildKeywordQuery, XApiV2Client } from "../src/listen/x-client.js";
-import { LocalSqliteMemory } from "../src/memory/local-sqlite.js";
+import { fakeTeamShared } from "./fake-memory.js";
 import { recordOutcome, summarizeByAngle } from "../src/results/tracker.js";
 import type { LlmCompletionRequest, LlmProvider, XPost, XReader } from "../src/types.js";
 import { compileRulebook } from "../src/voice/compile.js";
@@ -105,7 +105,7 @@ describe("market listening", () => {
   });
 
   it("saves a listen snapshot", async () => {
-    const memory = new LocalSqliteMemory({ filename: ":memory:" });
+    const { memory } = fakeTeamShared();
     try {
       const snapshot = await listenToMarket({
         brandId: "harbor",
@@ -125,7 +125,7 @@ describe("market listening", () => {
 
 describe("drafts, review, and results", () => {
   it("runs the loop with a scripted model and never marks a draft posted on its own", async () => {
-    const memory = new LocalSqliteMemory({ filename: ":memory:" });
+    const { memory } = fakeTeamShared();
     try {
       const rulebook = compileRulebook({ brandId: "harbor", answers: sampleAnswers() });
       await memory.saveRulebook(rulebook);
@@ -227,7 +227,7 @@ describe("drafts, review, and results", () => {
   });
 
   it("refuses to draft before onboarding", async () => {
-    const memory = new LocalSqliteMemory({ filename: ":memory:" });
+    const { memory } = fakeTeamShared();
     try {
       await expect(
         generateDrafts({

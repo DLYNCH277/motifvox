@@ -51,8 +51,6 @@ export { learnFromEdit, learnFromRejection, removedPhrases } from "./voice/learn
 export { lintPosts, lintText } from "./voice/linter.js";
 export { fetchWebsiteText, onboard, voiceSummary } from "./voice/onboard.js";
 
-export { LocalSqliteMemory } from "./memory/local-sqlite.js";
-export type { LocalSqliteOptions } from "./memory/local-sqlite.js";
 export { HttpMcpTransport, interpretToolResult, parseRpcBody } from "./memory/mcp.js";
 export type { HttpMcpOptions, McpTransport } from "./memory/mcp.js";
 export { TeamSharedMemory, isTeamSharedMemory } from "./memory/teamshared.js";

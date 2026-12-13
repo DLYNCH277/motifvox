@@ -1,10 +1,6 @@
-import { existsSync, mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
 import { describe, expect, it } from "vitest";
 
-import { LocalSqliteMemory } from "../src/memory/local-sqlite.js";
+import { fakeTeamShared } from "./fake-memory.js";
 import { compileRulebook } from "../src/voice/compile.js";
 import { learnFromEdit, learnFromRejection } from "../src/voice/learn.js";
 import { lintText } from "../src/voice/linter.js";
@@ -149,12 +145,8 @@ describe("learning from edits and rejections", () => {
 });
 
 describe("onboarding", () => {
-  it("stores the rulebook through the local adapter and keeps a JSON snapshot", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "motifvox-"));
-    const memory = new LocalSqliteMemory({
-      filename: join(dir, "motifvox.sqlite"),
-      snapshotDir: dir,
-    });
+  it("stores the rulebook in TeamShared", async () => {
+    const { memory } = fakeTeamShared();
     try {
       const rulebook = await onboard({
         input: { brandId: "harbor", websiteUrl: "https://example.com/about" },
@@ -170,7 +162,6 @@ describe("onboarding", () => {
       expect(loaded?.version).toBe(1);
       const versions = await memory.listRulebooks("harbor");
       expect(versions.map((item) => item.version)).toEqual([1]);
-      expect(existsSync(join(dir, "brands", "harbor", "rulebook-v1.json"))).toBe(true);
       const remembered = await memory.recall({ brandId: "harbor", query: "audience" });
       expect(remembered.length).toBeGreaterThan(0);
     } finally {
@@ -179,7 +170,7 @@ describe("onboarding", () => {
   });
 
   it("continues when the website fetch fails", async () => {
-    const memory = new LocalSqliteMemory({ filename: ":memory:" });
+    const { memory } = fakeTeamShared();
     try {
       const rulebook = await onboard({
         input: { brandId: "harbor", websiteUrl: "https://example.com/missing" },

@@ -2,7 +2,7 @@
 
 Motifvox is a voice-first marketing assistant. It keeps a falsifiable voice rulebook, remembers what was drafted and what a person changed, and drafts X posts for review. Phase 1 never posts. Approve means **ready-to-post**. A person posts by hand.
 
-TeamShared is the optional memory backend. Motifvox is the product.
+TeamShared is the required memory system. Motifvox is the product. There is no local-only mode.
 
 The core is a TypeScript library. A later web app (Next.js on Vercel) and a public MCP connector can import it. They should not grow a second copy of the voice, queue, or memory code.
 
@@ -10,7 +10,7 @@ The core is a TypeScript library. A later web app (Next.js on Vercel) and a publ
 
 1. **Onboard.** A website URL, sample posts, and an optional X handle, then a 10-question interview. The result is a versioned rulebook: do and don't rules, banned words and phrases, an on-voice / off-voice pair, plus audience and offer notes.
 2. **Learn from edits.** An edit or a rejection writes a new rulebook version and records which draft it came from.
-3. **Remember.** `context_prepare` runs before a generation turn. `context_commit` and `memory_remember` run after. Development and tests use a local SQLite working copy instead of TeamShared.
+3. **Remember.** TeamShared is the only store for the rulebook, drafts, reviews, listens, and results. `context_prepare` runs before a generation turn. `context_commit` and `memory_remember` run after. If TeamShared is not configured or cannot be reached, every command except `doctor` stops before it writes anything.
 4. **Listen on X.** Read-only recent search and user timelines. Posts are clustered into themes and pain points and saved to memory. Reddit is out of scope.
 5. **Draft.** Single posts and short threads for one angle, checked by a linter that flags banned words, off-voice patterns, and length, and scores the draft.
 6. **Review.** Approve, edit, or reject. There is no auto-publish path.
@@ -20,7 +20,7 @@ The core is a TypeScript library. A later web app (Next.js on Vercel) and a publ
 
 ```
 src/voice        interview, rulebook, linter, learning
-src/memory       MemoryAdapter, SQLite, TeamShared MCP client
+src/memory       MemoryAdapter and the TeamShared MCP client
 src/listen       X API v2 reads and clustering
 src/draft        LlmProvider and OpenAI-compatible client
 src/approval     human queue
@@ -33,7 +33,6 @@ flowchart LR
   CLI[CLI] --> Core[Motifvox core]
   Web[Future web app] --> Core
   Connector[Future MCP connector] --> Core
-  Core --> Local[(SQLite working copy)]
   Core --> TS[TeamShared MCP]
   Core --> X[X API v2 reads]
   Core --> LLM[OpenAI-compatible LLM]
@@ -58,7 +57,7 @@ import {
 
 ## Setup
 
-Node 22.5 or newer. Local memory uses Node's built-in SQLite, which still needs `--experimental-sqlite`. The npm scripts set that flag. Running `node dist/cli/main.js` directly re-executes itself with the flag.
+Node 22 or newer. Fill in `TEAMSHARED_MCP_URL` and `TEAMSHARED_API_KEY` before any command other than `doctor`.
 
 ```bash
 npm install
@@ -67,7 +66,7 @@ npm test
 npm run motifvox -- doctor
 ```
 
-Onboard without any API keys:
+With TeamShared configured:
 
 ```bash
 npm run motifvox -- onboard \
@@ -76,7 +75,7 @@ npm run motifvox -- onboard \
   --samples examples/sample-posts.txt
 ```
 
-Then, once keys are present:
+Then:
 
 ```bash
 npm run motifvox -- listen --brand harbor --keywords "voice, memory" --accounts "somehandle"
@@ -90,7 +89,7 @@ npm run motifvox -- results list --brand harbor
 
 `--json` prints the underlying record. Interactive onboard (no `--answers`) asks the ten questions in a terminal.
 
-Rulebook versions are rows in SQLite and JSON files at `.motifvox/brands/<brand>/rulebook-vN.json`. A later onboard stores the next version. It does not replace version 1. Page text from a website is kept as untrusted notes, not as a voice rule. The fetch follows redirects one hop at a time and refuses loopback, private, link-local, and carrier-grade NAT addresses.
+A later onboard stores the next rulebook version in TeamShared. It does not replace version 1. Page text from a website is kept as untrusted notes, not as a voice rule. The fetch follows redirects one hop at a time and refuses loopback, private, link-local, and carrier-grade NAT addresses.
 
 ## Environment
 
@@ -98,15 +97,13 @@ Copy `.env.example`. Blank values are ignored. Do not commit `.env`.
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
-| `MOTIFVOX_MEMORY` | no | `local` (default) or `teamshared` |
-| `MOTIFVOX_DATA_DIR` | no | Working copy directory. Default `.motifvox` |
 | `MOTIFVOX_BRAND_ID` | no | Default for `--brand` |
 | `LLM_API_KEY` | for `draft` | OpenAI-compatible bearer token |
 | `LLM_BASE_URL` | no | Default `https://api.openai.com/v1` |
 | `LLM_MODEL` | no | Default `gpt-4o-mini` |
 | `X_BEARER_TOKEN` | for `listen` | X API v2 app-only bearer. Reads only |
-| `TEAMSHARED_MCP_URL` | for TeamShared | Streamable HTTP MCP endpoint |
-| `TEAMSHARED_API_KEY` | for TeamShared | Bearer token. Sent only as `Authorization` |
+| `TEAMSHARED_MCP_URL` | yes, except `doctor` | Streamable HTTP endpoint |
+| `TEAMSHARED_API_KEY` | yes, except `doctor` | Bearer token. Sent only as `Authorization` |
 | `MOTIFVOX_NAMESPACE` | no | TeamShared container, for example `project:motifvox` |
 | `MOTIFVOX_GITHUB` | no | `owner/repo` tag on memories |
 | `MOTIFVOX_REPO` | no | Workspace slug tag |
@@ -122,14 +119,18 @@ Copy `.env.example`. Blank values are ignored. Do not commit `.env`.
 | Before drafting or another turn | `context_prepare`, then `memory_skill_get` for `motifvox-voice-<brand>` and `motifvox-voice` |
 | After a turn | `context_commit` |
 | When a rulebook, draft, listen snapshot, review, or result is saved | `memory_remember` |
-| When a fresh data dir has to reload | `memory_recall` by exact subject |
+| When a record is read back | `memory_recall` by exact subject, or by tags for a list |
 | `motifvox agent register` | `agent_create` |
 | Approve, only if `MOTIFVOX_WORK_PARENT_ID` is set | `request_gated_approval` with gate `external_send` |
 | `motifvox review external --decision reject\|skip` | `review_decide` |
 
 Accepting a TeamShared review is not implemented. Accept can run a held tool call, and Phase 1 does not run external actions.
 
-The SQLite file remains the working copy in TeamShared mode so drafts and rulebook versions stay addressable. Writes go to TeamShared first and the working copy second. If TeamShared rejects the write, the working copy is left as it was, so this directory cannot claim a turn that a fresh directory would not see. If the working copy fails after TeamShared accepted the write, the next read loads the remote record again. Deletes of the data directory are reloaded from TeamShared on the next read. Listings merge the brand index with records recalled by tag, and a newer draft timestamp replaces the cached copy.
+TeamShared is the source of truth. Motifvox does not keep a SQLite database. Each record is a TeamShared memory with a stable subject and tags (`motifvox`, `brand:<id>`, and the kind). Versions of the rulebook are separate subjects, plus a `:latest` subject that moves only when the saved version is the highest. Listings recall by tag and also read a brand index, then merge by id, so a missing index entry does not hide a record. A newer draft `updatedAt` is the one recall returns, because there is no second copy to go stale.
+
+`doctor` is the only command that runs without TeamShared. It reports whether the URL and key are set, and whether a configured server can be reached, and it does not print those secrets. Every other command stops with a clear error, before any write, if either value is missing or TeamShared cannot be reached.
+
+Tests talk to a mock TeamShared, not live keys (`npm test`). With real keys, the same CLI commands above store the brand in TeamShared.
 
 ## Voice rulebook
 
@@ -151,7 +152,7 @@ One page per source. Keywords are OR-ed and retweets are excluded. Clustering is
 
 ## How the next phases reuse this
 
-**Web app.** Call `loadConfig`, `createMemory`, `onboard`, `generateDrafts`, and `ApprovalQueue` from server actions or route handlers. Keep the queue on the server. Do not add a client-side publish button that talks to X. The rulebook JSON in the data dir is the same object the API should return.
+**Web app.** Call `loadConfig`, `createMemory`, `onboard`, `generateDrafts`, and `ApprovalQueue` from server actions or route handlers. Keep the queue on the server. Do not add a client-side publish button that talks to X. The rulebook comes back from TeamShared.
 
 **MCP connector.** Wrap the same functions as tools: onboard, listen, draft, review, results. Do not register a post tool. If a host wants a human gate, keep using `request_gated_approval` and leave the actual send outside Motifvox until a later phase designs it.
 
@@ -167,7 +168,7 @@ npm run build
 
 Lint is `tsc --noEmit` plus ESLint. Tests are Vitest. CI runs lint, test, and build on Node 22.
 
-The end-to-end test onboards, listens with a fake X client, drafts with a scripted model, edits, approves, rejects, and records results against the local adapter. No test calls a live LLM or the live X API.
+The end-to-end test onboards, listens with a fake X client, drafts with a scripted model, edits, approves, rejects, and records results against a mock TeamShared. No test calls a live LLM, the live X API, or a live TeamShared server.
 
 ## Phase 1 boundaries
 

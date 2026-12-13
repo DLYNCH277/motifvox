@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { runCli } from "../src/cli/main.js";
+import { fakeTeamShared } from "./fake-memory.js";
 
 describe("CLI", () => {
   it("onboards from an answers file and shows the rulebook", async () => {
@@ -22,13 +23,15 @@ describe("CLI", () => {
     }));
     const stdout: string[] = [];
     const stderr: string[] = [];
+    const fake = fakeTeamShared();
     const env = {
-      MOTIFVOX_MEMORY: "local",
-      MOTIFVOX_DATA_DIR: dir,
+      TEAMSHARED_MCP_URL: "https://mcp.example.test/mcp",
+      TEAMSHARED_API_KEY: "ts-test-secret",
       MOTIFVOX_BRAND_ID: "harbor",
     };
     const io = {
       env,
+      transport: fake.transport,
       stdout: (chunk: string) => stdout.push(chunk),
       stderr: (chunk: string) => stderr.push(chunk),
     };
@@ -45,16 +48,49 @@ describe("CLI", () => {
     expect(parsed.bannedWords.map((word) => word.toLowerCase())).toContain("unlock");
   });
 
+  it("refuses to onboard when TeamShared is not configured", async () => {
+    const fake = fakeTeamShared();
+    const stderr: string[] = [];
+    const code = await runCli(["onboard", "--brand", "harbor", "--answers", "/tmp/does-not-matter.json"], {
+      env: {},
+      transport: fake.transport,
+      stdout: () => undefined,
+      stderr: (chunk) => stderr.push(chunk),
+    });
+    expect(code).toBe(1);
+    expect(stderr.join("")).toMatch(/TeamShared is required/);
+    expect(stderr.join("")).toMatch(/Nothing was written/);
+    expect(fake.calls).toEqual([]);
+  });
+
+  it("stops before writing when TeamShared cannot be reached", async () => {
+    const fake = fakeTeamShared({ failConnect: true });
+    const stderr: string[] = [];
+    const code = await runCli(["rulebook", "show", "--brand", "harbor"], {
+      env: {
+        TEAMSHARED_MCP_URL: "https://mcp.example.test/mcp",
+        TEAMSHARED_API_KEY: "ts-test-secret",
+      },
+      transport: fake.transport,
+      stdout: () => undefined,
+      stderr: (chunk) => stderr.push(chunk),
+    });
+    expect(code).toBe(1);
+    expect(stderr.join("")).toMatch(/can't be reached/);
+    expect(stderr.join("")).toMatch(/Nothing was written/);
+    expect(fake.calls).toEqual([]);
+  });
+
   it("reports which secrets are set without printing them", async () => {
     const stdout: string[] = [];
     const code = await runCli(["doctor"], {
       env: {
-        MOTIFVOX_MEMORY: "local",
         LLM_API_KEY: "sk-test-secret-value",
         X_BEARER_TOKEN: "x-secret-token",
         TEAMSHARED_MCP_URL: "https://mcp.example.test/mcp",
         TEAMSHARED_API_KEY: "ts-secret",
       },
+      transport: fakeTeamShared().transport,
       stdout: (chunk) => stdout.push(chunk),
       stderr: () => undefined,
     });

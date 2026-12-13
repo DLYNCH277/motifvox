@@ -1,14 +1,9 @@
-import { existsSync, mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
 import { describe, expect, it } from "vitest";
 
 import { loadConfig } from "../src/config.js";
 import { buildDraftMessages, parseDraftResponse } from "../src/draft/generate.js";
 import { listenToMarket } from "../src/listen/listen.js";
 import { buildKeywordQuery } from "../src/listen/x-client.js";
-import { LocalSqliteMemory } from "../src/memory/local-sqlite.js";
 import { TeamSharedMemory } from "../src/memory/teamshared.js";
 import type { Draft, McpTransport } from "../src/index.js";
 import type { XPost, XReader } from "../src/types.js";
@@ -17,10 +12,11 @@ import { fetchWebsiteText } from "../src/voice/fetch-site.js";
 import { learnFromEdit } from "../src/voice/learn.js";
 import { onboard } from "../src/voice/onboard.js";
 import { sampleAnswerMap, sampleAnswers } from "./helpers.js";
+import { fakeTeamShared } from "./fake-memory.js";
 
 describe("review fixes", () => {
   it("keeps earlier rulebook versions when onboarding again", async () => {
-    const memory = new LocalSqliteMemory({ filename: ":memory:" });
+    const { memory } = fakeTeamShared();
     try {
       const first = await onboard({
         input: { brandId: "harbor" },
@@ -53,12 +49,12 @@ describe("review fixes", () => {
     }
   });
 
-  it("refuses to overwrite a rulebook version or escape the snapshot directory", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "motifvox-snap-"));
-    const memory = new LocalSqliteMemory({ filename: join(dir, "motifvox.sqlite"), snapshotDir: dir });
+  it("refuses to overwrite a rulebook version or store a non-integer version", async () => {
+    const { memory, calls } = fakeTeamShared();
     try {
       const rulebook = compileRulebook({ brandId: "harbor", answers: sampleAnswers() });
       await memory.saveRulebook(rulebook);
+      const writes = calls.filter((call) => call.name === "memory_remember").length;
       await expect(
         memory.saveRulebook({ ...rulebook, audience: "someone else", updatedAt: "2026-12-09T00:00:00.000Z" }),
       ).rejects.toThrow(/already exists/i);
@@ -68,7 +64,7 @@ describe("review fixes", () => {
         version: "../../../../../../tmp/mvx-escaped-proof" as unknown as number,
       };
       await expect(memory.saveRulebook(escaped)).rejects.toThrow(/version/i);
-      expect(existsSync("/tmp/mvx-escaped-proof.json")).toBe(false);
+      expect(calls.filter((call) => call.name === "memory_remember").length).toBe(writes);
     } finally {
       memory.close();
     }
@@ -134,7 +130,7 @@ describe("review fixes", () => {
   });
 
   it("does not let a stale review replace a newer draft", async () => {
-    const memory = new LocalSqliteMemory({ filename: ":memory:" });
+    const { memory } = fakeTeamShared();
     try {
       const draft: Draft = {
         id: "dft_1",
@@ -184,7 +180,7 @@ describe("review fixes", () => {
         return { ok: true, args };
       },
     };
-    const memory = new TeamSharedMemory(new LocalSqliteMemory({ filename: ":memory:" }), transport);
+    const memory = new TeamSharedMemory(transport);
     try {
       expect(await memory.getRulebook("harbor")).toBeNull();
       expect(await memory.listRulebooks("harbor")).toEqual([]);
@@ -195,7 +191,7 @@ describe("review fixes", () => {
   });
 
   it("keeps the previous market when a later listen returns no posts", async () => {
-    const memory = new LocalSqliteMemory({ filename: ":memory:" });
+    const { memory } = fakeTeamShared();
     const posts: XPost[] = [{ id: "1", text: "Brand memory resets between sessions and drafts drift" }];
     const x: XReader = {
       searchRecent: () => Promise.resolve(posts),

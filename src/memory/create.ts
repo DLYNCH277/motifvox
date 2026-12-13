@@ -1,29 +1,34 @@
-import { join } from "node:path";
-
 import type { MotifvoxConfig } from "../config.js";
 import { MotifvoxError } from "../errors.js";
-import type { MemoryAdapter } from "../types.js";
-import { LocalSqliteMemory } from "./local-sqlite.js";
+import type { McpTransport } from "./mcp.js";
 import { HttpMcpTransport } from "./mcp.js";
 import { TeamSharedMemory } from "./teamshared.js";
 
-export function createMemory(config: MotifvoxConfig): MemoryAdapter {
-  const local = new LocalSqliteMemory({
-    filename: join(config.dataDir, "motifvox.sqlite"),
-    snapshotDir: config.dataDir,
-  });
-  if (config.memory === "local") return local;
-  if (!config.teamshared) {
-    local.close();
+export function requireTeamSharedConfig(config: MotifvoxConfig): { mcpUrl: string; apiKey: string } {
+  if (config.localModeRequested) {
     throw new MotifvoxError(
       "config",
-      "TeamShared memory requires TEAMSHARED_MCP_URL and TEAMSHARED_API_KEY.",
+      "Motifvox requires TeamShared. Local-only mode has been removed. Set TEAMSHARED_MCP_URL and TEAMSHARED_API_KEY. Nothing was written.",
     );
   }
-  return new TeamSharedMemory(local, new HttpMcpTransport({
-    url: config.teamshared.mcpUrl,
-    apiKey: config.teamshared.apiKey,
-  }), {
+  if (!config.teamshared) {
+    throw new MotifvoxError(
+      "config",
+      "TeamShared is required. Set TEAMSHARED_MCP_URL and TEAMSHARED_API_KEY. Nothing was written.",
+    );
+  }
+  return config.teamshared;
+}
+
+export function createMemory(config: MotifvoxConfig, transport?: McpTransport): TeamSharedMemory {
+  const teamshared = requireTeamSharedConfig(config);
+  const mcp =
+    transport ??
+    new HttpMcpTransport({
+      url: teamshared.mcpUrl,
+      apiKey: teamshared.apiKey,
+    });
+  return new TeamSharedMemory(mcp, {
     agent: config.agent,
     ...(config.namespace ? { namespace: config.namespace } : {}),
     ...(config.github ? { github: config.github } : {}),

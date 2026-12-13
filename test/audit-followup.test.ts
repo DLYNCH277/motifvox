@@ -7,13 +7,13 @@ import { ApprovalQueue } from "../src/approval/queue.js";
 import { runCli } from "../src/cli/main.js";
 import { generateDrafts } from "../src/draft/generate.js";
 import { listenToMarket } from "../src/listen/listen.js";
-import { LocalSqliteMemory } from "../src/memory/local-sqlite.js";
 import { TeamSharedMemory } from "../src/memory/teamshared.js";
 import { recordOutcome } from "../src/results/tracker.js";
-import type { Draft, LlmCompletionRequest, LlmProvider, MemoryAdapter, XPost, XReader } from "../src/types.js";
+import type { Draft, LlmCompletionRequest, LlmProvider, XPost, XReader } from "../src/types.js";
 import type { McpTransport } from "../src/memory/mcp.js";
 import { compileRulebook } from "../src/voice/compile.js";
 import { sampleAnswers } from "./helpers.js";
+import { fakeTeamShared } from "./fake-memory.js";
 
 class ScriptedLlm implements LlmProvider {
   readonly id = "scripted";
@@ -92,11 +92,11 @@ describe("audit findings that the first suite missed", () => {
   it("drafts from a remote rulebook when the local working copy is empty", async () => {
     const { transport } = memoryServer();
     const rulebook = compileRulebook({ brandId: "harbor", answers: sampleAnswers() });
-    const seeded = new TeamSharedMemory(new LocalSqliteMemory({ filename: ":memory:" }), transport);
+    const seeded = new TeamSharedMemory(transport);
     await seeded.saveRulebook(rulebook);
     seeded.close();
 
-    const fresh = new TeamSharedMemory(new LocalSqliteMemory({ filename: ":memory:" }), transport);
+    const fresh = new TeamSharedMemory(transport);
     try {
       const drafts = await generateDrafts({
         brandId: "harbor",
@@ -114,8 +114,7 @@ describe("audit findings that the first suite missed", () => {
 
   it("replaces a cached draft when TeamShared has a newer updatedAt", async () => {
     const { transport, store } = memoryServer();
-    const local = new LocalSqliteMemory({ filename: ":memory:" });
-    const memory = new TeamSharedMemory(local, transport);
+    const memory = new TeamSharedMemory(transport);
     try {
       const original = draft();
       await memory.saveDraft(original);
@@ -149,7 +148,7 @@ describe("audit findings that the first suite missed", () => {
       }),
       tags: ["motifvox", "brand:harbor", "index"],
     });
-    const memory = new TeamSharedMemory(new LocalSqliteMemory({ filename: ":memory:" }), transport);
+    const memory = new TeamSharedMemory(transport);
     try {
       const drafts = await memory.listDrafts("harbor");
       expect(drafts.map((item) => item.id).sort()).toEqual(["dft_dropped", "dft_kept"]);
@@ -160,11 +159,10 @@ describe("audit findings that the first suite missed", () => {
 
   it("does not write the working copy when TeamShared rejects the write", async () => {
     const { transport } = memoryServer({ failRemember: true });
-    const local = new LocalSqliteMemory({ filename: ":memory:" });
-    const memory = new TeamSharedMemory(local, transport);
+    const memory = new TeamSharedMemory(transport);
     try {
       await expect(memory.saveDraft(draft())).rejects.toThrow(/remote remember failed/);
-      expect(await local.getDraft("dft_1")).toBeNull();
+      expect(await memory.getDraft("dft_1")).toBeNull();
     } finally {
       memory.close();
     }
@@ -172,8 +170,7 @@ describe("audit findings that the first suite missed", () => {
 
   it("does not commit locally when context_commit fails", async () => {
     const { transport } = memoryServer({ failCommit: true });
-    const local = new LocalSqliteMemory({ filename: ":memory:" });
-    const memory = new TeamSharedMemory(local, transport);
+    const memory = new TeamSharedMemory(transport);
     try {
       await expect(
         memory.commit({
@@ -182,7 +179,7 @@ describe("audit findings that the first suite missed", () => {
           facts: [{ content: "should not land locally", kind: "note", subject: "hidden" }],
         }),
       ).rejects.toThrow(/remote commit failed/);
-      expect(await local.recall({ brandId: "harbor", query: "should not land" })).toEqual([]);
+      expect(await memory.recall({ brandId: "harbor", query: "should not land" })).toEqual([]);
     } finally {
       memory.close();
     }
@@ -190,7 +187,7 @@ describe("audit findings that the first suite missed", () => {
 
   it("checks the full ready-to-post gate and blocks accept before any tool call", async () => {
     const { transport, calls } = memoryServer();
-    const memory = new TeamSharedMemory(new LocalSqliteMemory({ filename: ":memory:" }), transport, {
+    const memory = new TeamSharedMemory(transport, {
       workParentId: "work_parent",
     });
     try {
@@ -227,7 +224,7 @@ describe("audit findings that the first suite missed", () => {
   });
 
   it("finishes a missing approval log and commit on retry", async () => {
-    const memory = new LocalSqliteMemory({ filename: ":memory:" });
+    const { memory } = fakeTeamShared();
     try {
       const approved = draft({ status: "approved", readyToPost: true });
       await memory.saveDraft(approved);
@@ -256,7 +253,7 @@ describe("audit findings that the first suite missed", () => {
   });
 
   it("fences listened posts and does not describe a missing metric as zero", async () => {
-    const memory = new LocalSqliteMemory({ filename: ":memory:" });
+    const { memory } = fakeTeamShared();
     const posts: XPost[] = [{ id: "1", text: "Brand memory resets and the drafts drift badly" }];
     const x: XReader = {
       searchRecent: () => Promise.resolve(posts),
@@ -278,15 +275,8 @@ describe("audit findings that the first suite missed", () => {
   });
 
   it("does not keep a draft when the session commit fails", async () => {
-    const inner = new LocalSqliteMemory({ filename: ":memory:" });
-    await inner.saveRulebook(compileRulebook({ brandId: "harbor", answers: sampleAnswers() }));
-    const memory = new Proxy(inner, {
-      get(target, prop, receiver) {
-        if (prop === "commit") return () => Promise.reject(new Error("commit failed"));
-        const value = Reflect.get(target, prop, receiver) as unknown;
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    }) as MemoryAdapter;
+    const { memory } = fakeTeamShared({ failCommit: true });
+    await memory.saveRulebook(compileRulebook({ brandId: "harbor", answers: sampleAnswers() }));
     await expect(
       generateDrafts({
         brandId: "harbor",
@@ -295,9 +285,9 @@ describe("audit findings that the first suite missed", () => {
         llm: new ScriptedLlm(JSON.stringify({ drafts: [{ kind: "post", posts: ["The draft stays next to the rulebook."] }] })),
         count: 1,
       }),
-    ).rejects.toThrow(/commit failed/);
-    expect(await inner.listDrafts("harbor")).toEqual([]);
-    inner.close();
+    ).rejects.toThrow(/remote commit failed/);
+    expect(await memory.listDrafts("harbor")).toEqual([]);
+    memory.close();
   });
 });
 

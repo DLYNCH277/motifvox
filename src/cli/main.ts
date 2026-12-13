@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { spawnSync } from "node:child_process";
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { pathToFileURL } from "node:url";
@@ -10,6 +9,7 @@ import { generateDrafts } from "../draft/generate.js";
 import { MotifvoxError } from "../errors.js";
 import { listenToMarket } from "../listen/listen.js";
 import { createMemory } from "../memory/create.js";
+import type { McpTransport } from "../memory/mcp.js";
 import { isTeamSharedMemory } from "../memory/teamshared.js";
 import { createLlmProvider, createXReader } from "../providers.js";
 import { recordOutcome, summarizeOutcomes } from "../results/tracker.js";
@@ -25,6 +25,8 @@ export interface CliIo {
   stderr: (chunk: string) => void;
   env: NodeJS.ProcessEnv;
   ask?: (prompt: string) => Promise<string>;
+  /** Test hook. Production uses the TeamShared HTTP client from the environment. */
+  transport?: McpTransport;
 }
 
 const HELP = `Motifvox drafts in your voice and waits for a person.
@@ -53,7 +55,13 @@ export async function runCli(argv: string[], io: Partial<CliIo> = {}): Promise<n
   const stderr = io.stderr ?? ((chunk: string) => process.stderr.write(chunk));
   const env = io.env ?? process.env;
   const ask = io.ask;
-  const full: CliIo = { stdout, stderr, env, ...(ask ? { ask } : {}) };
+  const full: CliIo = {
+    stdout,
+    stderr,
+    env,
+    ...(ask ? { ask } : {}),
+    ...(io.transport ? { transport: io.transport } : {}),
+  };
   try {
     const args = parseArgs(argv);
     if (args.help || args.command.length === 0) {
@@ -61,7 +69,12 @@ export async function runCli(argv: string[], io: Partial<CliIo> = {}): Promise<n
       return args.command.length === 0 && !args.help ? 1 : 0;
     }
     const config = loadConfig(env);
-    if (flag(args, "data-dir")) config.dataDir = flag(args, "data-dir") as string;
+    if (flag(args, "data-dir")) {
+      throw new MotifvoxError(
+        "config",
+        "The data directory option was removed. TeamShared stores the brand. Nothing was written.",
+      );
+    }
     await dispatch(args, config, full);
     return 0;
   } catch (error) {
@@ -75,33 +88,35 @@ async function dispatch(args: ParsedArgs, config: MotifvoxConfig, io: CliIo): Pr
   const [group, action] = args.command;
   const json = flag(args, "json") !== undefined;
   if (group === "doctor") {
-    io.stdout(`${doctorReport(config)}\n`);
+    io.stdout(`${await doctorReport(config, io)}\n`);
     return;
   }
-  if (group === "onboard") return withMemory(config, (memory) => onboardCommand(args, config, io, memory, json));
-  if (group === "listen") return withMemory(config, (memory) => listenCommand(args, config, io, memory, json));
-  if (group === "draft") return withMemory(config, (memory) => draftCommand(args, config, io, memory, json));
+  if (group === "onboard") return withMemory(config, io, (memory) => onboardCommand(args, config, io, memory, json));
+  if (group === "listen") return withMemory(config, io, (memory) => listenCommand(args, config, io, memory, json));
+  if (group === "draft") return withMemory(config, io, (memory) => draftCommand(args, config, io, memory, json));
   if (group === "rulebook" && action === "show") {
-    return withMemory(config, (memory) => rulebookCommand(args, config, io, memory, json));
+    return withMemory(config, io, (memory) => rulebookCommand(args, config, io, memory, json));
   }
   if (group === "review") {
-    return withMemory(config, (memory) => reviewCommand(action, args, config, io, memory, json));
+    return withMemory(config, io, (memory) => reviewCommand(action, args, config, io, memory, json));
   }
   if (group === "results") {
-    return withMemory(config, (memory) => resultsCommand(action, args, config, io, memory, json));
+    return withMemory(config, io, (memory) => resultsCommand(action, args, config, io, memory, json));
   }
   if (group === "agent" && action === "register") {
-    return withMemory(config, (memory) => agentCommand(io, memory, json));
+    return withMemory(config, io, (memory) => agentCommand(io, memory, json));
   }
   throw new MotifvoxError("usage", `Unknown command. Run motifvox --help.`);
 }
 
 async function withMemory(
   config: MotifvoxConfig,
+  io: CliIo,
   run: (memory: MemoryAdapter) => Promise<void>,
 ): Promise<void> {
-  const memory = createMemory(config);
+  const memory = createMemory(config, io.transport);
   try {
+    await memory.connect();
     await run(memory);
   } finally {
     memory.close();
@@ -254,7 +269,7 @@ async function reviewCommand(
   }
   if (action === "external") {
     if (!isTeamSharedMemory(memory)) {
-      throw new MotifvoxError("config", "review external requires MOTIFVOX_MEMORY=teamshared.");
+      throw new MotifvoxError("config", "Motifvox requires TeamShared. Nothing was written.");
     }
     const decision = requireFlag(args, "decision");
     if (decision === "accept") {
@@ -334,7 +349,7 @@ async function rulebookCommand(
 
 async function agentCommand(io: CliIo, memory: MemoryAdapter, json: boolean): Promise<void> {
   if (!isTeamSharedMemory(memory)) {
-    throw new MotifvoxError("config", "agent register requires MOTIFVOX_MEMORY=teamshared.");
+    throw new MotifvoxError("config", "Motifvox requires TeamShared. Nothing was written.");
   }
   const result = await memory.registerAgent();
   emit(io, json, result, "Asked TeamShared to register the Motifvox agent. This does not post.\n");
@@ -363,11 +378,23 @@ async function defaultAsk(prompt: string): Promise<string> {
   }
 }
 
-function doctorReport(config: MotifvoxConfig): string {
+async function doctorReport(config: MotifvoxConfig, io: CliIo): Promise<string> {
   const line = (name: string, present: boolean) => `${name}: ${present ? "set" : "missing"}`;
+  let reach = "not configured";
+  if (config.localModeRequested) {
+    reach = "local mode was removed";
+  } else if (config.teamshared) {
+    try {
+      const memory = createMemory(config, io.transport);
+      await memory.connect();
+      memory.close();
+      reach = "reachable";
+    } catch {
+      reach = "unreachable";
+    }
+  }
   return [
-    `Motifvox memory: ${config.memory}`,
-    `Data dir: ${config.dataDir}`,
+    "Motifvox memory: teamshared (required)",
     line("LLM_API_KEY", Boolean(config.llm.apiKey)),
     `LLM_BASE_URL: ${config.llm.baseUrl}`,
     `LLM_MODEL: ${config.llm.model}`,
@@ -375,6 +402,7 @@ function doctorReport(config: MotifvoxConfig): string {
     line("TEAMSHARED_MCP_URL", Boolean(config.teamsharedUrl)),
     line("TEAMSHARED_API_KEY", config.teamsharedKeySet),
     line("MOTIFVOX_WORK_PARENT_ID", Boolean(config.workParentId)),
+    `TeamShared: ${reach}`,
     "Phase 1 does not post.",
   ].join("\n");
 }
@@ -410,23 +438,6 @@ function emit(io: CliIo, json: boolean, value: unknown, human: string): void {
 
 const invoked = process.argv[1] ? pathToFileURL(process.argv[1]).href : "";
 if (import.meta.url === invoked) {
-  const nodeOptions = process.env.NODE_OPTIONS ?? "";
-  const sqliteReady =
-    process.execArgv.includes("--experimental-sqlite") ||
-    nodeOptions.split(/\s+/).includes("--experimental-sqlite");
-  if (!sqliteReady) {
-    const child = spawnSync(
-      process.execPath,
-      [
-        "--experimental-sqlite",
-        "--disable-warning=ExperimentalWarning",
-        ...process.execArgv,
-        ...process.argv.slice(1),
-      ],
-      { stdio: "inherit", env: process.env },
-    );
-    process.exit(child.status ?? 1);
-  }
   loadDotEnv();
   runCli(process.argv.slice(2))
     .then((code) => {

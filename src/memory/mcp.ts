@@ -2,6 +2,8 @@ import { MotifvoxError } from "../errors.js";
 import { jsonRecord } from "../text.js";
 
 export interface McpTransport {
+  /** Open the MCP session. Must not write brand data. */
+  connect?: () => Promise<void>;
   callTool(name: string, args: Record<string, unknown>): Promise<unknown>;
 }
 
@@ -27,8 +29,20 @@ export class HttpMcpTransport implements McpTransport {
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
+  async connect(): Promise<void> {
+    try {
+      await this.ensureSession();
+    } catch (error) {
+      throw new MotifvoxError(
+        "teamshared_unreachable",
+        "TeamShared can't be reached. Check TEAMSHARED_MCP_URL and TEAMSHARED_API_KEY. Nothing was written.",
+        { cause: error },
+      );
+    }
+  }
+
   async callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
-    await this.ensureSession();
+    await this.connect();
     const result = await this.rpc("tools/call", { name, arguments: args });
     return interpretToolResult(result);
   }

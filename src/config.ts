@@ -1,8 +1,8 @@
 import { MotifvoxError } from "./errors.js";
 
 export interface MotifvoxConfig {
-  memory: "local" | "teamshared";
-  dataDir: string;
+  /** True when MOTIFVOX_MEMORY=local. That mode has been removed. */
+  localModeRequested: boolean;
   brandId?: string;
   github?: string;
   repo?: string;
@@ -17,11 +17,11 @@ export interface MotifvoxConfig {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): MotifvoxConfig {
-  const memoryRaw = envStr(env, "MOTIFVOX_MEMORY") ?? "local";
-  if (memoryRaw !== "local" && memoryRaw !== "teamshared") {
+  const memoryRaw = envStr(env, "MOTIFVOX_MEMORY");
+  if (memoryRaw && memoryRaw !== "teamshared" && memoryRaw !== "local") {
     throw new MotifvoxError(
       "config",
-      `MOTIFVOX_MEMORY must be local or teamshared. Received "${memoryRaw}".`,
+      `MOTIFVOX_MEMORY=${memoryRaw} is not used. Motifvox requires TeamShared.`,
     );
   }
   const mcpUrl = envStr(env, "TEAMSHARED_MCP_URL");
@@ -34,8 +34,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): MotifvoxConfig
   const xBearerToken = envStr(env, "X_BEARER_TOKEN");
   const llmKey = envStr(env, "LLM_API_KEY");
   return {
-    memory: memoryRaw,
-    dataDir: envStr(env, "MOTIFVOX_DATA_DIR") ?? ".motifvox",
+    localModeRequested: memoryRaw === "local",
     ...(brandId ? { brandId } : {}),
     ...(github ? { github } : {}),
     ...(repo ? { repo } : {}),

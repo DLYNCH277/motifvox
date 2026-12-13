@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { generateDrafts } from "../src/draft/generate.js";
 import { HttpMcpTransport, interpretToolResult, parseRpcBody } from "../src/memory/mcp.js";
-import { LocalSqliteMemory } from "../src/memory/local-sqlite.js";
 import { TeamSharedMemory } from "../src/memory/teamshared.js";
 import type { LlmCompletionRequest, LlmProvider } from "../src/types.js";
 import type { McpTransport } from "../src/memory/mcp.js";
@@ -54,7 +53,7 @@ function memoryServer(): { transport: McpTransport; calls: { name: string; args:
 describe("TeamShared adapter", () => {
   it("mirrors a rulebook through memory_remember and reads it back on a fresh cache", async () => {
     const { transport } = memoryServer();
-    const first = new TeamSharedMemory(new LocalSqliteMemory({ filename: ":memory:" }), transport, {
+    const first = new TeamSharedMemory(transport, {
       agent: "motifvox",
       namespace: "project:motifvox",
     });
@@ -62,13 +61,13 @@ describe("TeamShared adapter", () => {
     await first.saveRulebook(rulebook);
     first.close();
 
-    const second = new TeamSharedMemory(new LocalSqliteMemory({ filename: ":memory:" }), transport);
+    const second = new TeamSharedMemory(transport);
     const loaded = await second.getRulebook("harbor");
     expect(loaded?.audience).toBe(rulebook.audience);
     expect(loaded?.version).toBe(1);
     second.close();
 
-    const third = new TeamSharedMemory(new LocalSqliteMemory({ filename: ":memory:" }), transport);
+    const third = new TeamSharedMemory(transport);
     const listed = await third.listRulebooks("harbor");
     expect(listed.map((item) => item.version)).toEqual([1]);
     third.close();
@@ -76,7 +75,7 @@ describe("TeamShared adapter", () => {
 
   it("prepares context before drafting and commits the remote session afterward", async () => {
     const { transport, calls } = memoryServer();
-    const memory = new TeamSharedMemory(new LocalSqliteMemory({ filename: ":memory:" }), transport, {
+    const memory = new TeamSharedMemory(transport, {
       agent: "motifvox",
       workParentId: "work_parent",
     });
@@ -117,7 +116,7 @@ describe("TeamShared adapter", () => {
 
   it("skips the external_send gate when no parent work item is configured", async () => {
     const { transport, calls } = memoryServer();
-    const memory = new TeamSharedMemory(new LocalSqliteMemory({ filename: ":memory:" }), transport);
+    const memory = new TeamSharedMemory(transport);
     try {
       const result = await memory.requestExternalSendApproval({
         id: "dft_1",
@@ -203,21 +202,20 @@ describe("MCP HTTP transport", () => {
 });
 
 describe("config", () => {
-  it("defaults to local memory and ignores blank env values", () => {
+  it("ignores blank env values and treats local mode as removed", () => {
     const config = loadConfig({
       MOTIFVOX_MEMORY: " local ",
       LLM_API_KEY: "  ",
       X_BEARER_TOKEN: "",
-      MOTIFVOX_DATA_DIR: " data ",
     });
-    expect(config.memory).toBe("local");
-    expect(config.dataDir).toBe("data");
+    expect(config.localModeRequested).toBe(true);
+    expect(config.teamshared).toBeUndefined();
     expect(config.llm.apiKey).toBeUndefined();
     expect(config.xBearerToken).toBeUndefined();
     expect(config.llm.baseUrl).toBe("https://api.openai.com/v1");
   });
 
   it("rejects an unknown memory mode", () => {
-    expect(() => loadConfig({ MOTIFVOX_MEMORY: "redis" })).toThrow(/local or teamshared/);
+    expect(() => loadConfig({ MOTIFVOX_MEMORY: "redis" })).toThrow(/requires TeamShared/);
   });
 });
