@@ -89,7 +89,7 @@ npm run motifvox -- results list --brand harbor
 
 `--json` prints the underlying record. Interactive onboard (no `--answers`) asks the ten questions in a terminal.
 
-A later onboard stores the next rulebook version in TeamShared. It does not replace version 1. Page text from a website is kept as untrusted notes, not as a voice rule. The fetch follows redirects one hop at a time and refuses loopback, private, link-local, and carrier-grade NAT addresses.
+A later onboard stores the next rulebook version in TeamShared. It does not replace version 1. Page text from a website is kept as untrusted notes, not as a voice rule. The fetch checks the host, then connects to those addresses and refuses the socket if it lands somewhere else. Redirects are checked one hop at a time. Loopback, private, link-local, and carrier-grade NAT addresses are refused.
 
 ## Environment
 
@@ -126,7 +126,9 @@ Copy `.env.example`. Blank values are ignored. Do not commit `.env`.
 
 Accepting a TeamShared review is not implemented. Accept can run a held tool call, and Phase 1 does not run external actions.
 
-TeamShared is the source of truth. Motifvox does not keep a SQLite database. Each record is a TeamShared memory with a stable subject and tags (`motifvox`, `brand:<id>`, and the kind). Versions of the rulebook are separate subjects, plus a `:latest` subject that moves only when the saved version is the highest. Listings recall by tag and also read a brand index, then merge by id, so a missing index entry does not hide a record. A newer draft `updatedAt` is the one recall returns, because there is no second copy to go stale.
+TeamShared is the source of truth. Motifvox does not keep a SQLite database. Each record is a TeamShared memory with a stable subject and tags (`motifvox`, `brand:<id>`, and the kind). The same subject can exist more than once. A read keeps the newest `updatedAt`, and for a draft it prefers approved over pending when the timestamps match. A recall hit is kept only when its subject and brand tag are the brand that was asked for.
+
+Rulebook versions are separate subjects. `:latest` is written from the highest version that is actually stored, so a failed follow-up write cannot hide a newer version behind an older pointer. Listings ask memory_recall for up to 50 rows and follow `offset` until a short page. They also read every id on the fullest brand index. The MCP client only calls the tools in the table above, and it refuses a tool whose name would send or post. X, the model, and TeamShared calls time out. Scraped page text and X excerpts go in a delimited untrusted block of the user message. A missing signup, lead, or like stays "not recorded" in the angle totals. An X body with no `data` array is an error, not zero posts.
 
 `doctor` is the only command that runs without TeamShared. It reports whether the URL and key are set, and whether a configured server can be reached, and it does not print those secrets. Every other command stops with a clear error, before any write, if either value is missing or TeamShared cannot be reached.
 

@@ -22,6 +22,7 @@ export class OpenAiCompatibleProvider implements LlmProvider {
     const base = this.options.baseUrl.replace(/\/$/, "");
     const response = await this.fetchImpl(`${base}/chat/completions`, {
       method: "POST",
+      signal: AbortSignal.timeout(20_000),
       headers: {
         authorization: `Bearer ${this.options.apiKey}`,
         "content-type": "application/json",

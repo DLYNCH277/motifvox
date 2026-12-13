@@ -159,9 +159,10 @@ export interface PostOutcome {
 export interface AngleSummary {
   angle: string;
   posts: number;
-  signups: number;
-  leads: number;
-  likes: number;
+  /** Null when no outcome recorded this metric. A recorded zero stays zero. */
+  signups: number | null;
+  leads: number | null;
+  likes: number | null;
 }
 
 export type MemoryKind = "fact" | "preference" | "event" | "note" | "outreach";

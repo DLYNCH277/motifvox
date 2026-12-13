@@ -1,4 +1,6 @@
 import { lookup } from "node:dns/promises";
+import { request as httpRequest, type RequestOptions } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 
 import { MotifvoxError } from "../errors.js";
@@ -16,29 +18,36 @@ const BLOCKED_HOSTS = new Set([
 
 export type HostLookup = (host: string) => Promise<string[]>;
 
+/** Opens the already-checked addresses. Tests can replace this to prove the pin without a socket. */
+export type PinnedConnect = (target: URL, addresses: string[]) => Promise<Response>;
+
 /** Fetch one public page. Redirects are checked one hop at a time so a 302 cannot land on an internal address. */
 export async function fetchWebsiteText(
   url: string,
   fetchImpl: typeof fetch = fetch,
   lookupHost: HostLookup = defaultLookup,
+  connect: PinnedConnect = pinnedGet,
 ): Promise<string> {
-  let current = await assertPublicHttpUrl(url, lookupHost);
+  let current = await resolvePublic(url, lookupHost);
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const response = await fetchImpl(current, {
-      method: "GET",
-      redirect: "manual",
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-      headers: {
-        accept: "text/html, text/plain;q=0.9",
-        "user-agent": "Motifvox/0.1 (+https://github.com/DLYNCH277/motifvox)",
-      },
-    });
+    const response =
+      fetchImpl === fetch
+        ? await connect(current.url, current.addresses)
+        : await fetchImpl(current.url, {
+            method: "GET",
+            redirect: "manual",
+            signal: AbortSignal.timeout(TIMEOUT_MS),
+            headers: {
+              accept: "text/html, text/plain;q=0.9",
+              "user-agent": "Motifvox/0.1 (+https://github.com/DLYNCH277/motifvox)",
+            },
+          });
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get("location");
       if (!location || hop === MAX_REDIRECTS) {
         throw new MotifvoxError("website_fetch_failed", "Website fetch failed (redirect).");
       }
-      current = await assertPublicHttpUrl(new URL(location, current).href, lookupHost);
+      current = await resolvePublic(new URL(location, current.url).href, lookupHost);
       continue;
     }
     if (!response.ok) {
@@ -65,6 +74,10 @@ export function stripUrlUserinfo(url: string): string {
 }
 
 export async function assertPublicHttpUrl(url: string, lookupHost: HostLookup = defaultLookup): Promise<URL> {
+  return (await resolvePublic(url, lookupHost)).url;
+}
+
+async function resolvePublic(url: string, lookupHost: HostLookup): Promise<{ url: URL; addresses: string[] }> {
   const parsed = parseHttpUrl(url);
   parsed.username = "";
   parsed.password = "";
@@ -76,7 +89,7 @@ export async function assertPublicHttpUrl(url: string, lookupHost: HostLookup = 
     if (isBlockedAddress(host)) {
       throw new MotifvoxError("blocked_url", "Website URL must be a public http(s) address.");
     }
-    return parsed;
+    return { url: parsed, addresses: [host] };
   }
   let addresses: string[];
   try {
@@ -87,7 +100,80 @@ export async function assertPublicHttpUrl(url: string, lookupHost: HostLookup = 
   if (addresses.length === 0 || addresses.some((address) => isBlockedAddress(address))) {
     throw new MotifvoxError("blocked_url", "Website URL must be a public http(s) address.");
   }
-  return parsed;
+  return { url: parsed, addresses };
+}
+
+/** Connects to the addresses already checked, and refuses a socket that lands somewhere else. */
+export async function pinnedGet(target: URL, addresses: string[]): Promise<Response> {
+  const address = addresses.find((item) => !isBlockedAddress(item));
+  if (!address) {
+    throw new MotifvoxError("blocked_url", "Website URL must be a public http(s) address.");
+  }
+  const family = isIP(address) === 6 ? 6 : 4;
+  const transport = target.protocol === "https:" ? httpsRequest : httpRequest;
+  const options = {
+    host: address,
+    servername: target.hostname,
+    port: target.port || (target.protocol === "https:" ? 443 : 80),
+    path: `${target.pathname}${target.search}` || "/",
+    method: "GET",
+    headers: {
+      host: target.host,
+      accept: "text/html, text/plain;q=0.9",
+      "user-agent": "Motifvox/0.1 (+https://github.com/DLYNCH277/motifvox)",
+    },
+    timeout: TIMEOUT_MS,
+    lookup: (_hostname: string, opts: unknown, callback?: (err: NodeJS.ErrnoException | null, address: string, family: number) => void) => {
+      const done = typeof opts === "function" ? (opts as (err: NodeJS.ErrnoException | null, address: string, family: number) => void) : callback;
+      done?.(null, address, family);
+    },
+  } as RequestOptions;
+  return await new Promise((resolve, reject) => {
+    const req = transport(options, (res) => {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      res.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > MAX_BYTES) {
+          req.destroy();
+          reject(new MotifvoxError("website_fetch_failed", "Website response is too large."));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on("end", () => {
+        const headers = new Headers();
+        for (const [key, value] of Object.entries(res.headers)) {
+          if (typeof value === "string") headers.set(key, value);
+          else if (Array.isArray(value)) for (const item of value) headers.append(key, item);
+        }
+        resolve(new Response(Buffer.concat(chunks), { status: res.statusCode ?? 0, headers }));
+      });
+    });
+    req.on("socket", (socket) => {
+      const check = (): void => {
+        const remote = (socket.remoteAddress ?? "").toLowerCase().replace(/^::ffff:/, "");
+        const expected = address.toLowerCase();
+        if (remote && remote !== expected) {
+          req.destroy(new Error("connected address did not match the pinned address"));
+        }
+      };
+      if (socket.remoteAddress) check();
+      else socket.once("connect", check);
+    });
+    req.on("error", (error) => {
+      reject(
+        error instanceof MotifvoxError
+          ? error
+          : new MotifvoxError("website_fetch_failed", "Website fetch failed.", { cause: error }),
+      );
+    });
+    req.on("timeout", () => {
+      req.destroy();
+      reject(new MotifvoxError("website_fetch_failed", "Website fetch failed (timeout)."));
+    });
+    req.end();
+  });
 }
 
 export function isBlockedAddress(address: string): boolean {

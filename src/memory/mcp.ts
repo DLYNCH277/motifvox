@@ -1,6 +1,35 @@
 import { MotifvoxError } from "../errors.js";
 import { jsonRecord } from "../text.js";
 
+const REQUEST_TIMEOUT_MS = 20_000;
+
+/** Tools Motifvox is allowed to call. Anything that sends or posts is refused. */
+const ALLOWED_TOOLS = new Set([
+  "context_prepare",
+  "context_commit",
+  "memory_remember",
+  "memory_recall",
+  "memory_skill_get",
+  "request_gated_approval",
+  "review_decide",
+  "agent_create",
+]);
+
+export function assertMotifvoxTool(name: string): void {
+  const lowered = name.toLowerCase();
+  if (
+    lowered.includes("send") ||
+    lowered.includes("post") ||
+    lowered.includes("publish") ||
+    lowered.includes("tweet")
+  ) {
+    throw new MotifvoxError("tool_refused", `Motifvox will not call "${name}". Phase 1 does not send or post.`);
+  }
+  if (!ALLOWED_TOOLS.has(name)) {
+    throw new MotifvoxError("tool_refused", `Motifvox will not call "${name}".`);
+  }
+}
+
 export interface McpTransport {
   /** Open the MCP session. Must not write brand data. */
   connect?: () => Promise<void>;
@@ -42,6 +71,7 @@ export class HttpMcpTransport implements McpTransport {
   }
 
   async callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
+    assertMotifvoxTool(name);
     await this.connect();
     const result = await this.rpc("tools/call", { name, arguments: args });
     return interpretToolResult(result);
@@ -70,6 +100,7 @@ export class HttpMcpTransport implements McpTransport {
     const id = this.nextId++;
     const response = await this.fetchImpl(this.options.url, {
       method: "POST",
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       headers: this.headers(options?.sendSession !== false),
       body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
     });
@@ -85,6 +116,7 @@ export class HttpMcpTransport implements McpTransport {
   private async notify(method: string): Promise<void> {
     const response = await this.fetchImpl(this.options.url, {
       method: "POST",
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       headers: this.headers(true),
       body: JSON.stringify({ jsonrpc: "2.0", method }),
     });

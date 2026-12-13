@@ -147,25 +147,21 @@ export class TeamSharedMemory implements MemoryAdapter {
   async recall(input: { brandId: string; query?: string; limit?: number }): Promise<StoredMemory[]> {
     await this.gate();
     assertBrandId(input.brandId);
-    const result = await this.mcp.callTool("memory_recall", {
+    const hits = await this.recallHits({
       query: input.query && input.query.trim().length > 0 ? input.query : `motifvox ${input.brandId}`,
-      k: input.limit ?? 20,
-      detail: "full",
       filters: { tags: ["motifvox", `brand:${input.brandId}`] },
-      ...(this.options.repo ? { repo: this.options.repo } : {}),
-      ...(this.options.github ? { github: this.options.github } : {}),
     });
-    return extractRecords(result)
-      .filter((record) => Boolean(record.content))
-      .slice(0, input.limit ?? 20)
-      .map((record, index) => ({
-        id: record.subject ?? `mem_${index}`,
+    return hits
+      .filter((hit) => belongsToBrand(hit, input.brandId))
+      .slice(0, input.limit ?? 50)
+      .map((hit, index) => ({
+        id: hit.subject ?? `mem_${index}`,
         brandId: input.brandId,
-        content: record.content ?? "",
+        content: hit.content,
         kind: "note" as const,
-        createdAt: new Date(0).toISOString(),
-        ...(record.subject ? { subject: record.subject } : {}),
-        tags: ["motifvox", `brand:${input.brandId}`],
+        createdAt: hit.createdAt ?? new Date(0).toISOString(),
+        ...(hit.subject ? { subject: hit.subject } : {}),
+        tags: hit.tags,
       }));
   }
 
@@ -184,16 +180,20 @@ export class TeamSharedMemory implements MemoryAdapter {
     }
     const title = `Motifvox voice rulebook ${rulebook.brandId} v${rulebook.version}`;
     await this.rememberRecord(rulebook.brandId, subject, title, rulebook, "preference");
-    const latest = await this.getRulebook(rulebook.brandId);
-    if (!latest || rulebook.version >= latest.version) {
-      await this.rememberRecord(
-        rulebook.brandId,
-        latestSubject(rulebook.brandId),
-        title,
-        rulebook,
-        "preference",
+    const highest = await this.highestRulebook(rulebook.brandId, rulebook);
+    if (!highest) {
+      throw new MotifvoxError(
+        "teamshared_write",
+        "TeamShared did not return the rulebook version that was just saved.",
       );
     }
+    await this.rememberRecord(
+      rulebook.brandId,
+      latestSubject(rulebook.brandId),
+      `Motifvox voice rulebook ${rulebook.brandId} v${highest.version}`,
+      highest,
+      "preference",
+    );
     await this.updateIndex(rulebook.brandId, (index) => {
       if (!index.rulebookVersions.includes(rulebook.version)) index.rulebookVersions.push(rulebook.version);
     });
@@ -202,9 +202,11 @@ export class TeamSharedMemory implements MemoryAdapter {
   async getRulebook(brandId: string, version?: number): Promise<VoiceRulebook | null> {
     await this.gate();
     assertBrandId(brandId);
-    if (version !== undefined) assertRulebookVersion(version);
-    const subject = version === undefined ? latestSubject(brandId) : versionSubject(brandId, version);
-    return asRulebook(await this.pullJson<unknown>(subject), brandId, version);
+    if (version !== undefined) {
+      assertRulebookVersion(version);
+      return this.loadRulebookVersion(brandId, version);
+    }
+    return this.highestRulebook(brandId);
   }
 
   async listRulebooks(brandId: string): Promise<VoiceRulebook[]> {
@@ -481,37 +483,95 @@ export class TeamSharedMemory implements MemoryAdapter {
     await this.rememberRecord(brandId, `motifvox:index:${brandId}`, `Motifvox index for ${brandId}`, merged);
   }
 
+  /** Highest version that is actually stored, not whatever `:latest` happens to say. */
+  private async highestRulebook(brandId: string, also?: VoiceRulebook): Promise<VoiceRulebook | null> {
+    const versions = new Set(await this.rulebookVersions(brandId));
+    if (also) versions.add(also.version);
+    let best: VoiceRulebook | null = also ?? null;
+    for (const version of versions) {
+      const stored = await this.loadRulebookVersion(brandId, version);
+      if (stored && (!best || stored.version > best.version)) best = stored;
+    }
+    return best;
+  }
+
+  private async rulebookVersions(brandId: string): Promise<number[]> {
+    const versions = new Set<number>();
+    const index = await this.readIndex(brandId, true);
+    for (const version of index.rulebookVersions) versions.add(version);
+    for (const value of await this.pullTagged(brandId, "rulebook")) {
+      const found = asRulebook(value, brandId);
+      if (found) versions.add(found.version);
+    }
+    return [...versions].filter((version) => Number.isSafeInteger(version) && version >= 1);
+  }
+
+  private async loadRulebookVersion(brandId: string, version: number): Promise<VoiceRulebook | null> {
+    const hit = pickBest(await this.pullSubject(versionSubject(brandId, version)));
+    if (!hit) return null;
+    return asRulebook(parseStoredJson<unknown>(hit.content), brandId, version);
+  }
+
   private async pullTagged(brandId: string, kind: string): Promise<unknown[]> {
-    const result = await this.mcp.callTool("memory_recall", {
+    const hits = await this.recallHits({
       query: `motifvox ${kind} ${brandId}`,
-      k: 20,
-      detail: "full",
       filters: { tags: ["motifvox", `brand:${brandId}`, kind] },
-      ...(this.options.repo ? { repo: this.options.repo } : {}),
-      ...(this.options.github ? { github: this.options.github } : {}),
     });
     const values: unknown[] = [];
-    for (const record of extractRecords(result)) {
-      if (record.subject && !record.subject.startsWith(`motifvox:${kind}:`)) continue;
-      if (!record.content) continue;
-      const parsed = parseStoredJson<unknown>(record.content);
+    for (const hit of hits) {
+      if (!belongsToBrand(hit, brandId)) continue;
+      if (hit.subject && !hit.subject.startsWith(`motifvox:${kind}:`)) continue;
+      const parsed = parseStoredJson<unknown>(hit.content);
       if (parsed) values.push(parsed);
     }
     return values;
   }
 
   private async pullJson<T>(subject: string): Promise<T | null> {
-    const result = await this.mcp.callTool("memory_recall", {
+    const hit = pickBest(await this.pullSubject(subject));
+    if (!hit) return null;
+    return parseStoredJson<T>(hit.content);
+  }
+
+  private async pullSubject(subject: string): Promise<RecallHit[]> {
+    const hits = await this.recallHits({
       query: subject,
-      k: 5,
-      detail: "full",
       filters: { subject },
-      ...(this.options.repo ? { repo: this.options.repo } : {}),
-      ...(this.options.github ? { github: this.options.github } : {}),
     });
-    const match = extractRecords(result).find((record) => record.subject === subject);
-    if (!match?.content) return null;
-    return parseStoredJson<T>(match.content);
+    return hits.filter((hit) => hit.subject === subject);
+  }
+
+  /**
+   * Asks for up to 50, then follows offset. A page shorter than 20 is the end.
+   * A repeated page also stops the loop, which is what happens if the server ignores offset.
+   */
+  private async recallHits(args: { query: string; filters: Record<string, unknown> }): Promise<RecallHit[]> {
+    const seen = new Set<string>();
+    const all: RecallHit[] = [];
+    let offset = 0;
+    for (let page = 0; page < 20; page += 1) {
+      const result = await this.mcp.callTool("memory_recall", {
+        query: args.query,
+        k: 50,
+        offset,
+        detail: "full",
+        filters: args.filters,
+        ...(this.options.repo ? { repo: this.options.repo } : {}),
+        ...(this.options.github ? { github: this.options.github } : {}),
+      });
+      const hits = extractRecords(result).filter((hit) => !relaxedAndUnscoped(result, hit));
+      let added = 0;
+      for (const hit of hits) {
+        const key = `${hit.subject ?? ""}\n${hit.createdAt ?? ""}\n${hit.content}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        all.push(hit);
+        added += 1;
+      }
+      if (added === 0 || hits.length < 20) break;
+      offset += hits.length;
+    }
+    return all;
   }
 
   private scope(): Record<string, string> {
@@ -643,28 +703,87 @@ function isMissingSkill(error: unknown): boolean {
   return /not found|unknown skill|no such skill|404/i.test(message);
 }
 
-function extractRecords(result: unknown): { subject?: string; content?: string }[] {
+interface RecallHit {
+  subject?: string;
+  content: string;
+  tags: string[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+const STATUS_RANK: Record<string, number> = { approved: 3, pending: 2, rejected: 1 };
+
+function extractRecords(result: unknown): RecallHit[] {
   const record = jsonRecord(result);
   if (!record) return [];
   const records = record.records ?? record.results ?? record.hits;
-  if (!Array.isArray(records)) {
-    if (typeof record.content === "string") {
-      return [
-        {
-          ...(typeof record.subject === "string" ? { subject: record.subject } : {}),
-          content: record.content,
-        },
-      ];
-    }
-    return [];
-  }
-  return records.flatMap((item) => {
+  const rows = Array.isArray(records) ? records : record.content ? [record] : [];
+  return rows.flatMap((item) => {
     const row = jsonRecord(item);
-    if (!row) return [];
-    const content = typeof row.content === "string" ? row.content : undefined;
-    if (!content) return [];
-    return [{ ...(typeof row.subject === "string" ? { subject: row.subject } : {}), content }];
+    if (!row || typeof row.content !== "string") return [];
+    const tags = Array.isArray(row.tags) ? row.tags.filter((tag): tag is string => typeof tag === "string") : [];
+    return [
+      {
+        ...(typeof row.subject === "string" ? { subject: row.subject } : {}),
+        content: row.content,
+        tags,
+        ...(typeof row.created_at === "string" ? { createdAt: row.created_at } : {}),
+        ...(typeof row.updated_at === "string" ? { updatedAt: row.updated_at } : {}),
+      },
+    ];
   });
+}
+
+function belongsToBrand(hit: RecallHit, brandId: string): boolean {
+  const brands = hit.tags.filter((tag) => tag.startsWith("brand:")).map((tag) => tag.slice("brand:".length));
+  if (brands.some((brand) => brand !== brandId)) return false;
+  const encoded = encodedBrand(hit.subject);
+  if (encoded && encoded !== brandId) return false;
+  return brands.includes(brandId) || encoded === brandId;
+}
+
+function encodedBrand(subject: string | undefined): string | undefined {
+  if (!subject?.startsWith("motifvox:")) return undefined;
+  const [, kind, third] = subject.split(":");
+  if (kind === "rulebook" || kind === "index" || kind === "note") return third;
+  return undefined;
+}
+
+function relaxedAndUnscoped(result: unknown, hit: RecallHit): boolean {
+  const record = jsonRecord(result);
+  if (record?.filter_relaxed !== true) return false;
+  return hit.tags.every((tag) => !tag.startsWith("brand:")) && !encodedBrand(hit.subject);
+}
+
+function pickBest(hits: RecallHit[]): RecallHit | undefined {
+  return hits.reduce<RecallHit | undefined>((best, hit) => {
+    if (!best) return hit;
+    const left = rankHit(hit);
+    const right = rankHit(best);
+    if (left.richness !== right.richness) return left.richness > right.richness ? hit : best;
+    if (left.time !== right.time) return left.time > right.time ? hit : best;
+    return left.status > right.status ? hit : best;
+  }, undefined);
+}
+
+function rankHit(hit: RecallHit): { time: string; status: number; richness: number } {
+  const parsed = parseStoredJson<Record<string, unknown>>(hit.content);
+  const time =
+    textOf(parsed?.updatedAt) ||
+    textOf(parsed?.recordedAt) ||
+    textOf(parsed?.capturedAt) ||
+    textOf(parsed?.at) ||
+    hit.updatedAt ||
+    hit.createdAt ||
+    "";
+  const status = STATUS_RANK[textOf(parsed?.status) ?? ""] ?? 0;
+  const richness = Array.isArray(parsed?.draftIds) ? parsed.draftIds.length : 0;
+  const versions = Array.isArray(parsed?.rulebookVersions) ? parsed.rulebookVersions.length : 0;
+  return { time, status, richness: richness + versions };
+}
+
+function textOf(value: unknown): string {
+  return typeof value === "string" ? value : "";
 }
 
 function parseStoredJson<T>(content: string): T | null {

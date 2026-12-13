@@ -66,26 +66,47 @@ export async function summarizeOutcomes(memory: MemoryAdapter, brandId: string):
   return summarizeByAngle(await memory.listOutcomes(brandId));
 }
 
-/** Signups, then leads, then likes. Likes never outrank a signup or a lead. */
+/** Signups, then leads, then likes. A missing metric stays null and sorts below a recorded zero. */
 export function summarizeByAngle(outcomes: PostOutcome[]): AngleSummary[] {
-  const grouped = new Map<string, AngleSummary>();
+  const grouped = new Map<string, { angle: string; posts: number; signups: number[]; leads: number[]; likes: number[] }>();
   for (const outcome of outcomes) {
     const current = grouped.get(outcome.angle) ?? {
       angle: outcome.angle,
       posts: 0,
-      signups: 0,
-      leads: 0,
-      likes: 0,
+      signups: [],
+      leads: [],
+      likes: [],
     };
     current.posts += 1;
-    current.signups += outcome.signups ?? 0;
-    current.leads += outcome.leads ?? 0;
-    current.likes += outcome.likes ?? 0;
+    if (outcome.signups !== null) current.signups.push(outcome.signups);
+    if (outcome.leads !== null) current.leads.push(outcome.leads);
+    if (outcome.likes !== null) current.likes.push(outcome.likes);
     grouped.set(outcome.angle, current);
   }
-  return [...grouped.values()].sort(
-    (a, b) => b.signups - a.signups || b.leads - a.leads || b.likes - a.likes || a.angle.localeCompare(b.angle),
-  );
+  const sum = (values: number[]): number | null =>
+    values.length === 0 ? null : values.reduce((total, value) => total + value, 0);
+  return [...grouped.values()]
+    .map((row) => ({
+      angle: row.angle,
+      posts: row.posts,
+      signups: sum(row.signups),
+      leads: sum(row.leads),
+      likes: sum(row.likes),
+    }))
+    .sort(
+      (a, b) =>
+        compareRecorded(a.signups, b.signups) ||
+        compareRecorded(a.leads, b.leads) ||
+        compareRecorded(a.likes, b.likes) ||
+        a.angle.localeCompare(b.angle),
+    );
+}
+
+function compareRecorded(left: number | null, right: number | null): number {
+  if (left === null && right === null) return 0;
+  if (left === null) return 1;
+  if (right === null) return -1;
+  return right - left;
 }
 
 function metricLabel(value: number | null): string {

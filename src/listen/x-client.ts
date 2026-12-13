@@ -62,6 +62,7 @@ export class XApiV2Client implements XReader {
   private async get(path: string): Promise<unknown> {
     const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method: "GET",
+      signal: AbortSignal.timeout(20_000),
       headers: { authorization: `Bearer ${this.options.bearerToken}` },
     });
     const body = await response.text();
@@ -102,7 +103,12 @@ export function buildKeywordQuery(keywords: string[]): string {
 
 export function mapPosts(payload: unknown): XPost[] {
   const record = jsonRecord(payload);
-  if (!record || !Array.isArray(record.data)) return [];
+  if (!record || !("data" in record) || !Array.isArray(record.data)) {
+    throw new MotifvoxError(
+      "x_api",
+      "X API returned no data array. Motifvox did not treat that body as zero posts.",
+    );
+  }
   const includes = jsonRecord(record.includes);
   const users = new Map<string, string>();
   if (includes && Array.isArray(includes.users)) {

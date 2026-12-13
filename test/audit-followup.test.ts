@@ -55,11 +55,13 @@ function memoryServer(options?: { failRemember?: boolean; failCommit?: boolean }
             : [];
         if (subject) {
           const row = store.get(subject);
-          return row ? { records: [{ subject, content: row.content }] } : { records: [] };
+          return row
+            ? { records: [{ subject, content: row.content, tags: row.tags }] }
+            : { records: [] };
         }
         const records = [...store.entries()]
           .filter(([, row]) => tags.every((tag) => row.tags.includes(tag)))
-          .map(([key, row]) => ({ subject: key, content: row.content }));
+          .map(([key, row]) => ({ subject: key, content: row.content, tags: row.tags }));
         return { records };
       }
       if (name === "context_prepare") return { additional_context: "remote voice note", session_id: "ses_remote" };
@@ -274,7 +276,7 @@ describe("audit findings that the first suite missed", () => {
     }
   });
 
-  it("does not keep a draft when the session commit fails", async () => {
+  it("keeps a saved draft when the session commit fails, so the turn can be recovered", async () => {
     const { memory } = fakeTeamShared({ failCommit: true });
     await memory.saveRulebook(compileRulebook({ brandId: "harbor", answers: sampleAnswers() }));
     await expect(
@@ -286,7 +288,7 @@ describe("audit findings that the first suite missed", () => {
         count: 1,
       }),
     ).rejects.toThrow(/remote commit failed/);
-    expect(await memory.listDrafts("harbor")).toEqual([]);
+    expect(await memory.listDrafts("harbor")).toHaveLength(1);
     memory.close();
   });
 });
