@@ -204,14 +204,11 @@ export const PLAYBOOK_DOCS: PlaybookDoc[] = [
   },
 ];
 
-export function agentSpec(options: {
-  model: string;
-  budgetUsd: string;
-  budgetPeriod: "day" | "week" | "month";
-}): string {
+export function agentSpec(options: { model: string }): string {
   assertSafeToolPatterns(TOOL_PATTERNS);
   return JSON.stringify(
     {
+      version: 1,
       slug: AGENT_SLUG,
       display_name: AGENT_DISPLAY_NAME,
       kind: "specialist",
@@ -220,8 +217,6 @@ export function agentSpec(options: {
       persona_md: PERSONA_MD,
       skill_slugs: [...SKILL_NAMES],
       playbook_slugs: PLAYBOOKS.map((playbook) => playbook.name),
-      budget_usd: options.budgetUsd,
-      budget_period: options.budgetPeriod,
     },
     null,
     2,

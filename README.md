@@ -21,7 +21,7 @@ See the plan before anything is written:
 npm run motifvox -- install
 ```
 
-That dry run lists the agent, the skills, the playbooks, and a weekly routine that stays off. When it looks right:
+That dry run asks TeamShared to check the agent spec and prints TeamShared's answer. If TeamShared rejects the spec, the command stops and nothing is written. The plan lists the agent, the skills, the playbooks, and a weekly routine that stays off. When it looks right:
 
 ```bash
 npm run motifvox -- install --apply
